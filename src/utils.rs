@@ -750,10 +750,16 @@ pub fn deflate_compress(i: Vec<u8>) -> Result<Vec<u8>, String> {
 	e.finish().into_result().map_err(|e| e.to_string())
 }
 
+/// Largest inflated size accepted, to stop a tiny deflated blob from filling memory.
+const MAX_INFLATED_LEN: u64 = 256 * 1024;
+
 pub fn deflate_decompress(i: Vec<u8>) -> Result<Vec<u8>, String> {
-	let mut decoder = Decoder::new(&i[..]);
+	let mut decoder = Decoder::new(&i[..]).take(MAX_INFLATED_LEN + 1);
 	let mut out = Vec::new();
 	decoder.read_to_end(&mut out).map_err(|e| format!("Failed to read from gzip decoder: {e}"))?;
+	if out.len() as u64 > MAX_INFLATED_LEN {
+		return Err("Decompressed data too large".to_string());
+	}
 	Ok(out)
 }
 
@@ -813,7 +819,11 @@ pub async fn parse_post(post: &Value) -> Post {
 		let selftext = val(post, "selftext");
 		if selftext.contains("```") {
 			let mut html_output = String::new();
-			let parser = pulldown_cmark::Parser::new(&selftext);
+			// This path bypasses Reddit's sanitized `selftext_html`, so raw HTML must be shown as text.
+			let parser = pulldown_cmark::Parser::new(&selftext).map(|event| match event {
+				pulldown_cmark::Event::Html(t) | pulldown_cmark::Event::InlineHtml(t) => pulldown_cmark::Event::Text(t),
+				event => event,
+			});
 			pulldown_cmark::html::push_html(&mut html_output, parser);
 			rewrite_urls(&html_output)
 		} else {
@@ -1005,8 +1015,8 @@ static REGEX_URL_WWW: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"https?://w
 static REGEX_URL_OLD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"https?://old\.reddit\.com/(.*)").unwrap());
 static REGEX_URL_NP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"https?://np\.reddit\.com/(.*)").unwrap());
 static REGEX_URL_PLAIN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"https?://reddit\.com/(.*)").unwrap());
-static REGEX_URL_VIDEOS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"https?://v\.redd\.it/(.*)/DASH_([0-9]{2,4}(\.mp4|$|\?source=fallback))").unwrap());
-static REGEX_URL_VIDEOS_HLS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"https?://v\.redd\.it/(.+)/(HLSPlaylist\.m3u8.*)$").unwrap());
+static REGEX_URL_VIDEOS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"https?://(?:cf\.)?v\.redd\.it/(.*)/(DASH|CMAF)_([0-9]{2,4}(\.mp4|$|\?source=fallback))").unwrap());
+static REGEX_URL_VIDEOS_HLS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"https?://(?:cf\.)?v\.redd\.it/(.+)/(HLSPlaylist\.m3u8)").unwrap());
 static REGEX_URL_IMAGES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"https?://i\.redd\.it/(.*)").unwrap());
 static REGEX_URL_THUMBS_A: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"https?://a\.thumbs\.redditmedia\.com/(.*)").unwrap());
 static REGEX_URL_THUMBS_B: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"https?://b\.thumbs\.redditmedia\.com/(.*)").unwrap());
@@ -1028,6 +1038,7 @@ pub fn format_url(url: &str) -> String {
 				regex.captures(url).map_or(String::new(), |caps| match segments {
 					1 => [format, &caps[1]].join(""),
 					2 => [format, &caps[1], "/", &caps[2]].join(""),
+					3 => [format, &caps[1], "/", &caps[2], "/", &caps[3]].join(""),
 					_ => String::new(),
 				})
 			};
@@ -1058,7 +1069,8 @@ pub fn format_url(url: &str) -> String {
 				"old.reddit.com" => capture(&REGEX_URL_OLD, "/", 1),
 				"np.reddit.com" => capture(&REGEX_URL_NP, "/", 1),
 				"reddit.com" => capture(&REGEX_URL_PLAIN, "/", 1),
-				"v.redd.it" => chain!(capture(&REGEX_URL_VIDEOS, "/vid/", 2), capture(&REGEX_URL_VIDEOS_HLS, "/hls/", 2)),
+				// The cookied backend may hand back cf.v.redd.it (Cloudflare-fronted) video URLs; they serve the same media
+				"v.redd.it" | "cf.v.redd.it" => chain!(capture(&REGEX_URL_VIDEOS, "/vid/", 3), capture(&REGEX_URL_VIDEOS_HLS, "/hls/", 2)),
 				"i.redd.it" => capture(&REGEX_URL_IMAGES, "/img/", 1),
 				"a.thumbs.redditmedia.com" => capture(&REGEX_URL_THUMBS_A, "/thumb/a/", 1),
 				"b.thumbs.redditmedia.com" => capture(&REGEX_URL_THUMBS_B, "/thumb/b/", 1),
@@ -1086,10 +1098,12 @@ pub fn render_bullet_lists(input_text: &str) -> String {
 
 // These are links we want to replace in-body
 static REDDIT_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"href="(https|http|)://(www\.|old\.|np\.|amp\.|new\.|)(reddit\.com|redd\.it)/"#).unwrap());
-static REDDIT_PREVIEW_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"https?://(external-preview|preview|i)\.redd\.it(.*)").unwrap());
+// The second group stops `i.redd.it.example.org` from matching.
+static REDDIT_PREVIEW_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"https?://(external-preview|preview|i)\.redd\.it([^\w.-]|$)").unwrap());
 static REDDIT_EMOJI_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"https?://(?:www\.)?redditstatic\.com/[^\s"'<>]*"#).unwrap());
-static REDLIB_PREVIEW_LINK_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"/(img|preview/)(pre|external-pre)?/(.*?)>"#).unwrap());
-static REDLIB_PREVIEW_TEXT_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r">(.*?)</a>").unwrap());
+// A preview link up to its first `</a>`, and the `</p>` if that closes the paragraph
+static REDDIT_PREVIEW_PARAGRAPH_REGEX: LazyLock<Regex> =
+	LazyLock::new(|| Regex::new(r#"<p><a href="https?://(external-preview|preview|i)\.redd\.it(/[^>\n]*>)(.*?)</a>(</p>)?"#).unwrap());
 
 /// Rewrite Reddit links to Redlib in body of text
 pub fn rewrite_urls(input_text: &str) -> String {
@@ -1105,28 +1119,21 @@ pub fn rewrite_urls(input_text: &str) -> String {
 	text1 = text1.replace("%5C", "").replace("\\_", "_");
 
 	// Rewrite external media previews to Redlib
-	loop {
-		if REDDIT_PREVIEW_REGEX.find(&text1).is_none() {
-			return text1;
-		} else {
-			let formatted_url = format_url(REDDIT_PREVIEW_REGEX.find(&text1).map(|x| x.as_str()).unwrap_or_default());
+	let preview_type = |host: &str| match host {
+		"preview" => "/preview/pre",
+		"external-preview" => "/preview/external-pre",
+		_ => "/img",
+	};
 
-			let image_url = REDLIB_PREVIEW_LINK_REGEX.find(&formatted_url).map_or("", |m| m.as_str());
-			let mut image_caption = REDLIB_PREVIEW_TEXT_REGEX.find(&formatted_url).map_or("", |m| m.as_str());
-
-			/* As long as image_caption isn't empty remove first and last four characters of image_text to leave us with just the text in the caption without any HTML.
-			This makes it possible to enclose it in a <figcaption> later on without having stray HTML breaking it */
-			if !image_caption.is_empty() {
-				image_caption = &image_caption[1..image_caption.len() - 4];
+	// A paragraph that is only a preview link becomes an embedded image, with the link text as caption unless that is a link itself
+	text1 = REDDIT_PREVIEW_PARAGRAPH_REGEX
+		.replace_all(&text1, |caps: &regex::Captures<'_>| {
+			if caps.get(4).is_none() {
+				return caps[0].to_string();
 			}
-
-			// image_url contains > at the end of it, and right above this we remove image_text's front >, leaving us with just a single > between them
-			let image_to_replace = format!("<p><a href=\"{image_url}{image_caption}</a></p>");
-
-			/* We don't want to show a caption that's just the image's link, so we check if we find a Reddit preview link within the image's caption.
-			If we don't find one we must have actual text, so we include a <figcaption> block that contains it.
-			Otherwise we don't include the <figcaption> block as we don't need it. */
-			let _image_replacement = if REDDIT_PREVIEW_REGEX.find(image_caption).is_none() {
+			let image_url = format!("{}{}", preview_type(&caps[1]), &caps[2]);
+			let image_caption = &caps[3];
+			if REDDIT_PREVIEW_REGEX.find(image_caption).is_none() {
 				// Without this " would show as \" instead. "\&quot;" is how the quotes are formatted within image_text beforehand
 				format!(
 					"<figure><a href=\"{image_url}<img loading=\"lazy\" src=\"{image_url}</a><figcaption>{}</figcaption></figure>",
@@ -1134,23 +1141,13 @@ pub fn rewrite_urls(input_text: &str) -> String {
 				)
 			} else {
 				format!("<figure><a href=\"{image_url}<img loading=\"lazy\" src=\"{image_url}</a></figure>")
-			};
+			}
+		})
+		.to_string();
 
-			/* In order to know if we're dealing with a normal or external preview we need to take a look at the first capture group of REDDIT_PREVIEW_REGEX
-			if it's preview we're dealing with something that needs /preview/pre, external-preview is /preview/external-pre, and i is /img */
-			let reddit_preview_regex_capture = REDDIT_PREVIEW_REGEX.captures(&text1).unwrap().get(1).map_or("", |m| m.as_str());
-
-			let _preview_type = match reddit_preview_regex_capture {
-				"preview" => "/preview/pre",
-				"external-preview" => "/preview/external-pre",
-				_ => "/img",
-			};
-
-			text1 = REDDIT_PREVIEW_REGEX
-				.replace(&text1, format!("{_preview_type}$2"))
-				.replace(&image_to_replace, &_image_replacement)
-		}
-	}
+	REDDIT_PREVIEW_REGEX
+		.replace_all(&text1, |caps: &regex::Captures<'_>| format!("{}{}", preview_type(&caps[1]), &caps[2]))
+		.to_string()
 }
 
 // These links all follow a pattern of "https://reddit-econ-prod-assets-permanent.s3.amazonaws.com/asset-manager/SUBREDDIT_ID/RANDOM_FILENAME.png"
@@ -1303,12 +1300,26 @@ pub fn template(t: &impl Template) -> Response<Body> {
 }
 
 pub fn redirect(path: &str) -> Response<Body> {
+	let escaped = htmlescape::encode_minimal(path);
 	Response::builder()
 		.status(302)
 		.header("content-type", "text/html")
 		.header("Location", path)
-		.body(format!("Redirecting to <a href=\"{path}\">{path}</a>...").into())
+		.body(format!("Redirecting to <a href=\"{escaped}\">{escaped}</a>...").into())
 		.unwrap_or_default()
+}
+
+/// Returns `path` if it stays on this instance, otherwise `/`. Use it on every
+/// query value that ends up in [`redirect`]. Rejected: `//host` and `/\host`
+/// (browsers read both as another host), absolute URLs, and control characters
+/// (browsers drop tabs and newlines, so `/<tab>/host` is also `//host`).
+pub fn local_path(path: &str) -> String {
+	let mut chars = path.chars();
+	match (chars.next(), chars.next()) {
+		(Some('/'), None) => path.to_string(),
+		(Some('/'), Some(second)) if second != '/' && second != '\\' && !path.chars().any(char::is_control) => path.to_string(),
+		_ => "/".to_string(),
+	}
 }
 
 /// Renders a generic error landing page.
@@ -1496,11 +1507,11 @@ mod tests {
 			format_url("https://preview.redd.it/qwerty.jpg?auto=webp&s=asdf"),
 			"/preview/pre/qwerty.jpg?auto=webp&s=asdf"
 		);
-		assert_eq!(format_url("https://v.redd.it/foo/DASH_360.mp4?source=fallback"), "/vid/foo/360.mp4");
-		assert_eq!(
-			format_url("https://v.redd.it/foo/HLSPlaylist.m3u8?a=bar&v=1&f=sd"),
-			"/hls/foo/HLSPlaylist.m3u8?a=bar&v=1&f=sd"
-		);
+		assert_eq!(format_url("https://v.redd.it/foo/DASH_360.mp4?source=fallback"), "/vid/foo/DASH/360.mp4");
+		// cookied backend hands out cf.v.redd.it URLs; they must rewrite to the same /hls/ and /vid/ routes
+		assert_eq!(format_url("https://cf.v.redd.it/foo/HLSPlaylist.m3u8?f=hd&v=1&a=bar"), "/hls/foo/HLSPlaylist.m3u8");
+		assert_eq!(format_url("https://cf.v.redd.it/foo/DASH_360.mp4?source=fallback"), "/vid/foo/DASH/360.mp4");
+		assert_eq!(format_url("https://v.redd.it/foo/HLSPlaylist.m3u8?a=bar&v=1&f=sd"), "/hls/foo/HLSPlaylist.m3u8");
 		assert_eq!(format_url("https://www.redditstatic.com/gold/awards/icon/icon.png"), "/static/gold/awards/icon/icon.png");
 		assert_eq!(
 			format_url("https://www.redditstatic.com/marketplace-assets/v1/core/emotes/snoomoji_emotes/free_emotes_pack/shrug.gif"),
@@ -1591,6 +1602,10 @@ mod tests {
 			r#"<p><a href="https://preview.redd.it/6awags382xo31.png?width=2560&amp;format=png&amp;auto=webp&amp;s=9c563aed4f07a91bdd249b5a3cea43a79710dcfc">caption 1</a></p>"#;
 		let output = r#"<figure><a href="/preview/pre/6awags382xo31.png?width=2560&amp;format=png&amp;auto=webp&amp;s=9c563aed4f07a91bdd249b5a3cea43a79710dcfc"><img loading="lazy" src="/preview/pre/6awags382xo31.png?width=2560&amp;format=png&amp;auto=webp&amp;s=9c563aed4f07a91bdd249b5a3cea43a79710dcfc"></a><figcaption>caption 1</figcaption></figure>"#;
 		assert_eq!(rewrite_urls(input), output);
+
+		let lookalike = r#"<a href="https://i.redd.it.example.org/a.jpg">https://preview.redd.it-example.org/a.jpg</a>"#;
+		assert_eq!(rewrite_urls(lookalike), lookalike);
+		assert_eq!(rewrite_urls("see https://i.redd.it"), "see /img");
 	}
 
 	#[test]

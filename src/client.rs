@@ -15,6 +15,7 @@ use std::result::Result;
 use std::sync::atomic::Ordering;
 use std::sync::atomic::{AtomicBool, AtomicU16};
 use std::sync::LazyLock;
+use std::time::Duration;
 use wreq::dns::{Addrs, Name, Resolve, Resolving};
 use wreq::redirect::Policy;
 use wreq::{header as wreq_header, Client as WreqClient, Method, Response as WreqResponse};
@@ -73,6 +74,12 @@ impl Resolve for RedditDnsResolver {
 	}
 }
 
+/// Connecting to Reddit or a CDN takes well under this.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Per read, not in total: it restarts after every chunk, so long video streams
+/// still work, but an upstream that goes silent can't hold a request forever.
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub fn build_client() -> WreqClient {
 	// Keeping this list short to aid in privacy.
 	// The more emulations, the more unique a fingerprint each instance has.
@@ -111,6 +118,8 @@ pub fn build_client() -> WreqClient {
 		.default_headers(headers)
 		.redirect(Policy::none())
 		.dns_resolver(RedditDnsResolver)
+		.connect_timeout(CONNECT_TIMEOUT)
+		.read_timeout(READ_TIMEOUT)
 		.build()
 		.expect("Should always be able to build a client")
 }
@@ -437,6 +446,17 @@ fn upstream_status_message(status: u16, detail: &str) -> Option<String> {
 /// Make a request to a Reddit API and parse the JSON response
 #[cached(size = 100, time = 30, result = true)]
 pub async fn json(path: String, quarantine: bool) -> Result<Value, String> {
+	if let Some(result) = crate::gql::route_extra(path.clone(), quarantine).await {
+		return result;
+	}
+	// Reddit answers /r/all with 403, but still serves the same feed as the
+	// multireddit /r/all%2B. A bare `+` reads as a space and gets a fixed copy
+	// of r/popular's first page.
+	let path = if let Some(rest) = path.strip_prefix("/r/all/") {
+		format!("/r/all%2B/{rest}")
+	} else {
+		path
+	};
 	// Closure to quickly build errors
 	let err = |msg: &str, e: String, path: String| -> Result<Value, String> {
 		// eprintln!("{} - {}: {}", url, msg, e);

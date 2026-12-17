@@ -5,10 +5,10 @@ use std::collections::HashMap;
 // CRATES
 use crate::server::ResponseExt;
 use crate::subreddit::join_until_size_limit;
-use crate::utils::{deflate_decompress, redirect, template, Preferences};
+use crate::utils::{deflate_decompress, local_path, redirect, template, Preferences};
 use askama::Template;
 use cookie::Cookie;
-use futures_lite::StreamExt;
+use hyper::body::HttpBody;
 use hyper::{Body, Request, Response};
 use time::{Duration, OffsetDateTime};
 use tokio::time::timeout;
@@ -46,6 +46,25 @@ const PREFS: [&str; 19] = [
 	"remove_default_feeds",
 ];
 
+/// Largest `POST /settings` form accepted. A full form is well under 1 KiB.
+const SETTINGS_BODY_LIMIT: usize = 64 * 1024;
+/// Largest `POST /settings/encoded-restore` body accepted.
+const RESTORE_BODY_LIMIT: usize = 1024 * 1024;
+
+/// Reads the whole body, or returns `None` as soon as it passes `limit` bytes,
+/// so an oversized upload is never buffered in full.
+async fn read_body_limited(mut body: Body, limit: usize) -> Result<Option<Vec<u8>>, String> {
+	let mut data = Vec::new();
+	while let Some(chunk) = body.data().await {
+		let chunk = chunk.map_err(|e| e.to_string())?;
+		if data.len() + chunk.len() > limit {
+			return Ok(None);
+		}
+		data.extend_from_slice(&chunk);
+	}
+	Ok(Some(data))
+}
+
 // FUNCTIONS
 
 /// Retrieve cookies from request "Cookie" header
@@ -60,7 +79,7 @@ pub async fn get(req: Request<Body>) -> Result<Response<Body>, String> {
 /// Set cookies using response "Set-Cookie" header
 pub async fn set(req: Request<Body>) -> Result<Response<Body>, String> {
 	// Split the body into parts
-	let (parts, mut body) = req.into_parts();
+	let (parts, body) = req.into_parts();
 
 	// Grab existing cookies
 	let _cookies: Vec<Cookie<'_>> = parts
@@ -70,15 +89,7 @@ pub async fn set(req: Request<Body>) -> Result<Response<Body>, String> {
 		.filter_map(|header| Cookie::parse(header.to_str().unwrap_or_default()).ok())
 		.collect();
 
-	// Aggregate the body...
-	// let whole_body = hyper::body::aggregate(req).await.map_err(|e| e.to_string())?;
-	let body_bytes = body
-		.try_fold(Vec::new(), |mut data, chunk| {
-			data.extend_from_slice(&chunk);
-			Ok(data)
-		})
-		.await
-		.map_err(|e| e.to_string())?;
+	let body_bytes = read_body_limited(body, SETTINGS_BODY_LIMIT).await?.ok_or("Request body too large")?;
 
 	let form = url::form_urlencoded::parse(&body_bytes).collect::<HashMap<_, _>>();
 
@@ -119,11 +130,7 @@ fn set_cookies_method(req: Request<Body>, remove_cookies: bool) -> Response<Body
 	let path = match form.get("redirect") {
 		Some(value) => {
 			let value = value.replace("%26", "&").replace("%23", "#");
-			if value.starts_with('/') {
-				value
-			} else {
-				format!("/{value}")
-			}
+			local_path(&if value.starts_with('/') { value } else { format!("/{value}") })
 		}
 		None => "/".to_string(),
 	};
@@ -273,13 +280,7 @@ pub async fn update(req: Request<Body>) -> Result<Response<Body>, String> {
 }
 
 pub async fn encoded_restore(req: Request<Body>) -> Result<Response<Body>, String> {
-	let body = hyper::body::to_bytes(req.into_body())
-		.await
-		.map_err(|e| format!("Failed to get bytes from request body: {e}"))?;
-
-	if body.len() > 1024 * 1024 {
-		return Err("Request body too large".to_string());
-	}
+	let body = read_body_limited(req.into_body(), RESTORE_BODY_LIMIT).await?.ok_or("Request body too large")?;
 
 	let encoded_prefs = form_urlencoded::parse(&body)
 		.find(|(key, _)| key == "encoded_prefs")

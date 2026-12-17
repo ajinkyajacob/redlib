@@ -179,17 +179,27 @@ pub async fn token_daemon() {
 	}
 }
 
+/// Clears [`OAUTH_IS_ROLLING_OVER`] on drop, so a cancelled or panicking refresh
+/// can't leave the flag set and turn every later refresh into a no-op.
+struct RollingGuard;
+
+impl Drop for RollingGuard {
+	fn drop(&mut self) {
+		OAUTH_IS_ROLLING_OVER.store(false, Ordering::SeqCst);
+	}
+}
+
 pub async fn force_refresh_token() {
 	if OAUTH_IS_ROLLING_OVER.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
 		trace!("Skipping refresh token roll over, already in progress");
 		return;
 	}
+	let _guard = RollingGuard;
 
 	trace!("Rolling over refresh token. Current rate limit: {}", OAUTH_RATELIMIT_REMAINING.load(Ordering::SeqCst));
 	let new_client = Oauth::new().await;
 	OAUTH_CLIENT.swap(new_client.into());
 	OAUTH_RATELIMIT_REMAINING.store(99, Ordering::SeqCst);
-	OAUTH_IS_ROLLING_OVER.store(false, Ordering::SeqCst);
 }
 
 #[derive(Debug, Clone, Default)]
@@ -284,13 +294,17 @@ impl OauthBackend for MobileSpoofAuth {
 		// and really only as privacy-concerning as the OAuth token itself.
 		if let Some(header) = resp.headers().get("x-reddit-loid") {
 			let header_val: &wreq::header::HeaderValue = header;
-			self.additional_headers.insert("x-reddit-loid".to_owned(), header_val.to_str().unwrap().to_string());
+			if let Ok(value) = header_val.to_str() {
+				self.additional_headers.insert("x-reddit-loid".to_owned(), value.to_string());
+			}
 		}
 
 		// Same with x-reddit-session
 		if let Some(header) = resp.headers().get("x-reddit-session") {
 			let header_val: &wreq::header::HeaderValue = header;
-			self.additional_headers.insert("x-reddit-session".to_owned(), header_val.to_str().unwrap().to_string());
+			if let Ok(value) = header_val.to_str() {
+				self.additional_headers.insert("x-reddit-session".to_owned(), value.to_string());
+			}
 		}
 
 		trace!("Serializing response...");
@@ -313,7 +327,7 @@ impl OauthBackend for MobileSpoofAuth {
 			.as_u64()
 			.ok_or_else(|| AuthError::Field((json.clone(), "expires_in: as_u64")))?;
 
-		info!("[✅] Success - Retrieved token \"{}...\", expires in {}", &token[..32], expires_in);
+		info!("[✅] Success - Retrieved token \"{}...\", expires in {}", token.get(..32).unwrap_or(&token), expires_in);
 
 		Ok(OauthResponse {
 			token,
@@ -397,13 +411,17 @@ impl OauthBackend for GenericWebAuth {
 		// and really only as privacy-concerning as the OAuth token itself.
 		if let Some(header) = resp.headers().get("x-reddit-loid") {
 			let header_val: &wreq::header::HeaderValue = header;
-			self.additional_headers.insert("x-reddit-loid".to_owned(), header_val.to_str().unwrap().to_string());
+			if let Ok(value) = header_val.to_str() {
+				self.additional_headers.insert("x-reddit-loid".to_owned(), value.to_string());
+			}
 		}
 
 		// Same with x-reddit-session
 		if let Some(header) = resp.headers().get("x-reddit-session") {
 			let header_val: &wreq::header::HeaderValue = header;
-			self.additional_headers.insert("x-reddit-session".to_owned(), header_val.to_str().unwrap().to_string());
+			if let Ok(value) = header_val.to_str() {
+				self.additional_headers.insert("x-reddit-session".to_owned(), value.to_string());
+			}
 		}
 
 		trace!("Serializing GenericWebAuth response...");

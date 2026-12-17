@@ -1,8 +1,8 @@
 #![allow(clippy::cmp_owned)]
 
 use crate::utils::{
-	catch_random, error, filter_posts, format_num, format_url, get_filters, info, nsfw_landing, param, redirect, rewrite_urls, setting, template, to_absolute_url, val, Post,
-	Preferences, Subreddit,
+	catch_random, error, filter_posts, format_num, format_url, get_filters, info, local_path, nsfw_landing, param, redirect, rewrite_urls, setting, template, to_absolute_url,
+	val, Post, Preferences, Subreddit,
 };
 use crate::{client::json, server::RequestExt, server::ResponseExt};
 use crate::{config, utils};
@@ -133,7 +133,7 @@ pub async fn community(req: Request<Body>) -> Result<Response<Body>, String> {
 		return Ok(nsfw_landing(req, req_url).await.unwrap_or_default());
 	}
 
-	let mut params = String::from("&raw_json=1");
+	let mut params = format!("&raw_json=1{}", default_timeframe(&sort, &query));
 	if sub_name == "popular" {
 		let geo_filter = match GEO_FILTER_MATCH.captures(&query) {
 			Some(geo_filter) => geo_filter["region"].to_string(),
@@ -215,7 +215,7 @@ pub fn quarantine(req: &Request<Body>, sub: String, restriction: &str) -> Respon
 pub async fn add_quarantine_exception(req: Request<Body>) -> Result<Response<Body>, String> {
 	let subreddit = req.param("sub").ok_or("Invalid URL")?;
 	let redir = param(&format!("?{}", req.uri().query().unwrap_or_default()), "redir").ok_or("Invalid URL")?;
-	let mut response = redirect(&redir);
+	let mut response = redirect(&local_path(&redir));
 	response.insert_cookie(
 		Cookie::build((&format!("allow_quaran_{}", subreddit.to_lowercase()), "true"))
 			.path("/")
@@ -351,7 +351,7 @@ pub async fn subscriptions_filters(req: Request<Body>) -> Result<Response<Body>,
 	// Redirect back to subreddit
 	// check for redirect parameter if unsubscribing/unfiltering from outside sidebar
 	let path = if let Some(redirect_path) = param(&format!("?{query}"), "redirect") {
-		format!("/{redirect_path}")
+		local_path(&format!("/{redirect_path}"))
 	} else {
 		format!("/r/{sub}")
 	};
@@ -666,7 +666,8 @@ pub async fn rss(req: Request<Body>) -> Result<Response<Body>, String> {
 	};
 
 	// Get path
-	let path = format!("/r/{sub}/{sort}.json?{}", req.uri().query().unwrap_or_default());
+	let query_text = req.uri().query().unwrap_or_default();
+	let path = format!("/r/{sub}/{sort}.json?{}{}", query_text, default_timeframe(&sort, query_text));
 
 	// Get subreddit link
 	let subreddit_link: String = format!("{}/r/{sub}", config::get_setting("REDLIB_FULL_URL").unwrap_or_default());
@@ -711,6 +712,15 @@ pub async fn rss(req: Request<Body>) -> Result<Response<Body>, String> {
 	res.headers_mut().insert(CONTENT_TYPE, hyper::header::HeaderValue::from_static("application/rss+xml"));
 
 	Ok(res)
+}
+
+/// Reddit's API reads a missing `t` as all time, while reddit.com and the timeframe menu show today.
+fn default_timeframe(sort: &str, query: &str) -> &'static str {
+	if matches!(sort, "top" | "controversial") && param(&format!("?{query}"), "t").unwrap_or_default().is_empty() {
+		"&t=day"
+	} else {
+		""
+	}
 }
 
 // Set enclosure image for RSS feed item

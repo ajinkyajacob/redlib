@@ -7,10 +7,18 @@
 
 use crate::client::{json, CLIENT, OAUTH_CLIENT};
 use crate::utils::{format_url, param};
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use base64::{
+	engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+	Engine as _,
+};
 use cached::proc_macro::cached;
 use chrono::DateTime;
+use futures_lite::future::Boxed;
+use futures_lite::FutureExt;
+use regex::Regex;
 use serde_json::{json as json_value, Value};
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 const GQL_HOSTS: [&str; 2] = ["https://gql-fed.reddit.com/", "https://cf.gql-fed.reddit.com/"];
@@ -21,8 +29,11 @@ const POST_COMMENTS_HASH: &str = "314f29c2494fd78c7844ef2c6b09acb4bef5b37ab50b4d
 const USER_PROFILE_HASH: &str = "a05c628c5469c6b107c85988a8b1d0b79a2e7b6150ebd3a449c67e226e975ddc";
 // Android SubredditInfoByName persisted operation, same APK.
 const SUBREDDIT_INFO_HASH: &str = "8c1815b07b762aee3c086cc84306f14b3907018e9ee152046c8e4d08ad4c7b88";
+const SUBREDDIT_WIKI_HASH: &str = "32f9314683f033a76812f772bbba771958760286c5cd28c558071a3ff4eb231f";
+const SUBREDDIT_FEED_HASH: &str = "97046e2a48050f10a507db354a8da60955ffccb586dcf63163bdfc6610d5cf7a";
 const COMMENT_COUNT: u32 = 200;
 const MAX_DEPTH: u32 = 10;
+const PAGE_SIZE: usize = 25;
 
 /// A Redditor's profile. The anonymous `/user/{name}/about.json` endpoint
 /// answers 403, so user pages read the same GraphQL surface the app uses.
@@ -170,8 +181,27 @@ async fn query(body: &Value) -> Result<Value, String> {
 	Err(last_error)
 }
 
+/// Runs a persisted GraphQL query.
+async fn query_op(operation: &str, hash: &str, variables: &Value) -> Result<Value, String> {
+	let body = json_value!({
+		"operationName": operation,
+		"variables": variables,
+		"extensions": { "persistedQuery": { "version": 1, "sha256Hash": hash } }
+	});
+	query(&body).await
+}
+
 async fn request(host: &str, body: &Value) -> Result<Value, String> {
 	let mut builder = CLIENT.post(host).timeout(Duration::from_secs(20));
+	// Reddit answers the GraphQL host with 403 over HTTP/2 in some environments.
+	builder = builder.version(wreq::Version::HTTP_11);
+	if let Some(operation) = body["operationName"].as_str() {
+		builder = builder.header("X-APOLLO-OPERATION-NAME", operation);
+	}
+	if let Some(hash) = body["extensions"]["persistedQuery"]["sha256Hash"].as_str() {
+		builder = builder.header("X-APOLLO-OPERATION-ID", hash);
+	}
+	builder = builder.header("Accept", "application/json");
 	for (key, value) in &OAUTH_CLIENT.load_full().headers_map {
 		if !key.eq_ignore_ascii_case("content-type") {
 			builder = builder.header(key, value);
@@ -502,6 +532,426 @@ fn table(node: &Value, media: &Value) -> String {
 		out += "</tr>";
 	}
 	out + "</tbody></table>"
+}
+
+static WIKI_PATH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^/r/([^/]+)/wiki/(.+)\.json$").unwrap());
+static COMBINED_PATH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^/r/([^/]+)/(new|rising)\.json$").unwrap());
+static HEADING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<h([1-6])>(.*?)</h[1-6]>").unwrap());
+static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[^>]*>").unwrap());
+
+fn is_name(name: &str) -> bool {
+	!name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Routes JSON API paths that GraphQL answers: wiki pages, `/r/all` New and
+/// Rising, and combined feeds whose New and Rising the JSON API refuses.
+pub fn route_extra(path: String, _quarantine: bool) -> Boxed<Option<Result<Value, String>>> {
+	async move {
+		let route = path.split('?').next().unwrap_or_default().to_string();
+		if let Some(caps) = WIKI_PATH.captures(&route) {
+			let sub = caps[1].to_string();
+			let page = caps[2].to_string();
+			return Some(wiki(&sub, &page).await);
+		}
+		if let Some(caps) = COMBINED_PATH.captures(&route) {
+			let raw = caps[1].replace("%2B", "+").replace("%2b", "+");
+			if raw.contains('+') {
+				let sort = caps[2].to_string();
+				let subs: Vec<String> = raw.split('+').filter(|s| !s.is_empty()).map(str::to_lowercase).collect();
+				if subs.len() > 1 && subs.iter().all(|s| is_name(s)) {
+					return Some(combined_feed(&path, &subs, &sort).await);
+				}
+				return None;
+			}
+		}
+		if let Some(sort) = route.strip_prefix("/r/all/").and_then(|rest| rest.strip_suffix(".json")) {
+			if matches!(sort, "new" | "rising") {
+				return Some(all_feed(&path, sort).await);
+			}
+		}
+		None
+	}
+	.boxed()
+}
+
+/// A wiki page as the JSON API's, without `content_html` if it doesn't exist.
+pub async fn wiki(sub: &str, page: &str) -> Result<Value, String> {
+	let variables = json_value!({
+		"subredditName": sub,
+		"pageName": page,
+		"includePage": true,
+		"includePageContent": true,
+		"includeMediaFragment": true,
+		"includeIsRevisable": false,
+		"includeRevisionsCount": false,
+		"includePageTitle": false,
+	});
+	let response = query_op("SubredditWiki", SUBREDDIT_WIKI_HASH, &variables).await?;
+	let info = &response["data"]["subredditInfoByName"];
+	if info["__typename"] != "Subreddit" {
+		return Err(format!("r/{sub} is unavailable"));
+	}
+	let page = &info["wiki"]["page"];
+	if page["status"] != "VALID" {
+		return Ok(json_value!({ "reason": page["status"] }));
+	}
+	let content = &page["content"];
+	let richtext: Value = content["richtext"].as_str().and_then(|r| serde_json::from_str(r).ok()).unwrap_or_default();
+	let html = format!("<div class=\"md wiki\">{}</div>", wiki_toc(&render(&richtext["document"], &content["richtextMedia"])));
+	Ok(json_value!({ "kind": "wikipage", "data": { "content_html": html } }))
+}
+
+/// Gives the headings the ids Reddit's wiki gives them and puts its table of
+/// contents in front, nested like Reddit nests it.
+fn wiki_toc(html: &str) -> String {
+	let mut seen: HashMap<String, usize> = HashMap::new();
+	let mut lists: Vec<(usize, String)> = vec![(0, String::new())];
+	let mut previous = 0;
+	let body = HEADING.replace_all(html, |caps: &regex::Captures| {
+		let text = htmlescape::decode_html(&TAG.replace_all(&caps[2], "")).unwrap_or_default();
+		if text.is_empty() {
+			return caps[0].to_string();
+		}
+		let mut id = "wiki_".to_string();
+		for byte in text.replace(' ', "_").to_lowercase().bytes() {
+			match byte {
+				b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'.' | b'-' => id.push(byte as char),
+				_ => id += &format!(".{byte:02X}"),
+			}
+		}
+		let count = seen.entry(id.clone()).or_default();
+		*count += 1;
+		if *count > 1 {
+			id += &count.to_string();
+		}
+
+		let level = caps[1].parse().unwrap_or(1);
+		if previous != 0 && level > previous {
+			lists.push((level, String::new()));
+		} else {
+			while lists.len() > 1 && lists.last().is_some_and(|(l, _)| *l > level) {
+				close_toc_list(&mut lists);
+			}
+		}
+		previous = level;
+		if let Some((_, list)) = lists.last_mut() {
+			*list += &format!("<li class=\"{id}\"><a href=\"#{id}\">{}</a></li>", htmlescape::encode_minimal(&text));
+		}
+		format!("<h{level} id=\"{id}\">{}</h{level}>", &caps[2])
+	});
+	if previous == 0 {
+		return html.to_string();
+	}
+	while lists.len() > 1 {
+		close_toc_list(&mut lists);
+	}
+	format!("<div class=\"toc\"><ul>{}</ul></div>{body}", lists[0].1)
+}
+
+fn close_toc_list(lists: &mut Vec<(usize, String)>) {
+	if let Some((_, list)) = lists.pop() {
+		if let Some((_, parent)) = lists.last_mut() {
+			*parent += &format!("<li class=\"toc_child\"><ul>{list}</ul></li>");
+		}
+	}
+}
+
+fn is_fullname(cursor: &str) -> bool {
+	cursor.starts_with("t3_") || cursor.starts_with("t1_")
+}
+
+fn to_cursor(after: &str) -> String {
+	if is_fullname(after) {
+		STANDARD.encode(after)
+	} else {
+		after.to_string()
+	}
+}
+
+fn from_cursor(cursor: &str) -> String {
+	STANDARD
+		.decode(cursor)
+		.ok()
+		.and_then(|c| String::from_utf8(c).ok())
+		.filter(|c| is_fullname(c))
+		.unwrap_or_else(|| cursor.to_string())
+}
+
+fn next_cursor(connection: &Value) -> String {
+	let has_next = connection["pageInfo"]["hasNextPage"] != false;
+	connection["pageInfo"]["endCursor"].as_str().filter(|_| has_next).map(from_cursor).unwrap_or_default()
+}
+
+/// A comment's, post's or page's `content` as HTML: its richtext, else its
+/// markdown as escaped plain text.
+fn content_html(content: &Value) -> String {
+	let richtext: Value = content["richtext"].as_str().and_then(|r| serde_json::from_str(r).ok()).unwrap_or_default();
+	if richtext["document"].is_array() {
+		return render(&richtext["document"], &content["richtextMedia"]);
+	}
+	match content["markdown"].as_str().filter(|m| !m.is_empty()) {
+		Some(markdown) => format!("<p>{}</p>", htmlescape::encode_minimal(markdown)),
+		None => String::new(),
+	}
+}
+
+fn flair_parts(flair: &Value) -> (&'static str, Value) {
+	let richtext: Value = flair["richtext"].as_str().and_then(|r| serde_json::from_str(r).ok()).unwrap_or_default();
+	let kind = if richtext.as_array().is_some_and(|r| !r.is_empty()) {
+		"richtext"
+	} else if flair["text"].as_str().is_some_and(|t| !t.is_empty()) {
+		"text"
+	} else {
+		""
+	};
+	(kind, richtext)
+}
+
+fn awards(awardings: &Value) -> Vec<Value> {
+	awardings
+		.as_array()
+		.into_iter()
+		.flatten()
+		.map(|a| {
+			let award = &a["award"];
+			let icon = award["static_icon_16"]["url"].as_str().or(award["icon_16"]["url"].as_str());
+			json_value!({ "name": award["name"], "count": a["total"], "resized_icons": [{ "url": icon }] })
+		})
+		.collect()
+}
+
+fn source(media: &Value) -> Value {
+	json_value!({ "url": media["url"], "width": media["dimensions"]["width"], "height": media["dimensions"]["height"] })
+}
+
+/// Converts a GraphQL post to an item of the JSON API's listing shape.
+fn convert(node: &Value) -> Value {
+	let fullname = node["id"].as_str().unwrap_or_default();
+	let content = &node["content"];
+	let (selftext, selftext_html) = if content.is_object() {
+		(content["markdown"].clone(), format!("<div class=\"md\">{}</div>", content_html(content)))
+	} else {
+		(Value::Null, String::new())
+	};
+	let author = &node["authorInfo"];
+	let author_flair = &node["authorFlair"];
+	let (author_flair_type, author_flair_richtext) = flair_parts(author_flair);
+	let flair = &node["flair"];
+	let (link_flair_type, link_flair_richtext) = flair_parts(flair);
+	let domain = node["domain"].as_str().unwrap_or_default();
+	let is_self = node["isSelfPost"] == true;
+
+	let mut data = json_value!({
+		"id": fullname.strip_prefix("t3_").unwrap_or(fullname),
+		"name": fullname,
+		"title": node["title"].as_str().or(node["postTitle"].as_str()),
+		"subreddit": node["subreddit"]["name"],
+		"author": author["name"].as_str().or(author["displayName"].as_str()).unwrap_or("[deleted]"),
+		"author_flair_type": author_flair_type,
+		"author_flair_richtext": author_flair_richtext,
+		"author_flair_text": author_flair["text"],
+		"author_flair_background_color": author_flair["template"]["backgroundColor"],
+		"author_flair_text_color": author_flair["textColor"].as_str().map(str::to_lowercase),
+		"link_flair_type": link_flair_type,
+		"link_flair_richtext": link_flair_richtext,
+		"link_flair_text": flair["text"],
+		"link_flair_background_color": flair["template"]["backgroundColor"],
+		"link_flair_text_color": flair["textColor"].as_str().map(str::to_lowercase),
+		"distinguished": node["distinguishedAs"].as_str().map(str::to_lowercase),
+		"removed_by_category": node["removedByCategory"].as_str().map(str::to_lowercase),
+		"selftext": selftext,
+		"selftext_html": selftext_html,
+		"score": node["score"].as_i64().unwrap_or_default(),
+		"hide_score": node["isScoreHidden"] == true,
+		"upvote_ratio": node["upvoteRatio"],
+		"created_utc": timestamp(&node["createdAt"]).unwrap_or_default(),
+		"edited": timestamp(&node["editedAt"]).map_or(Value::Bool(false), Value::from),
+		"num_comments": node["commentCount"].as_i64().unwrap_or_default(),
+		"over_18": node["isNsfw"] == true,
+		"spoiler": node["isSpoiler"] == true,
+		"stickied": node["isStickied"] == true,
+		"locked": node["isLocked"] == true,
+		"archived": node["isArchived"] == true,
+		"permalink": node["permalink"],
+		"url": node["url"],
+		"url_overridden_by_dest": if is_self { Value::Null } else { node["url"].clone() },
+		"domain": domain,
+		"is_self": is_self,
+		"is_reddit_media_domain": domain == "i.redd.it" || domain == "v.redd.it",
+		"post_hint": node["postHint"].as_str().map(|hint| hint.to_lowercase().replace('_', ":")),
+		"thumbnail": node["thumbnail"]["url"].as_str().unwrap_or_default(),
+		"thumbnail_width": node["thumbnail"]["dimensions"]["width"],
+		"thumbnail_height": node["thumbnail"]["dimensions"]["height"],
+		"all_awardings": awards(&node["awardings"]),
+	});
+
+	data["suggested_sort"] = node["suggestedCommentSort"].as_str().map(str::to_lowercase).into();
+
+	let media = &node["media"];
+	let still = &media["still"]["source"];
+	if still.is_object() {
+		let mut image = json_value!({ "source": source(still), "variants": {} });
+		let mp4 = &media["animated"]["mp4_source"];
+		if mp4.is_object() {
+			image["variants"]["mp4"] = json_value!({ "source": source(mp4) });
+		}
+		data["preview"] = json_value!({ "images": [image] });
+	}
+	let streaming = &media["streaming"];
+	if streaming.is_object() {
+		let mp4 = media["packagedMedia"]["muxedMp4s"]["recommended"]["url"].as_str().or(media["download"]["url"].as_str());
+		let hls = streaming["hlsUrl"].as_str().filter(|url| url.contains(".m3u8"));
+		data["secure_media"] = json_value!({ "reddit_video": { "fallback_url": mp4, "hls_url": hls, "is_gif": streaming["isGif"] == true } });
+	}
+
+	if let Some(items) = node["gallery"]["items"].as_array() {
+		let items: Vec<&Value> = items.iter().filter(|item| item["media"]["id"].is_string()).collect();
+		data["is_gallery"] = true.into();
+		data["gallery_data"] = json_value!({
+			"items": items
+				.iter()
+				.map(|item| json_value!({ "media_id": item["media"]["id"], "caption": item["caption"], "outbound_url": item["outboundUrl"] }))
+				.collect::<Vec<_>>()
+		});
+		data["media_metadata"] = items
+			.iter()
+			.filter_map(|item| {
+				let media = &item["media"];
+				let image = json_value!({ "u": media["url"], "gif": media["url"], "x": media["width"], "y": media["height"] });
+				Some((media["id"].as_str()?.to_string(), json_value!({ "m": media["mimetype"], "s": image })))
+			})
+			.collect::<serde_json::Map<_, _>>()
+			.into();
+	}
+
+	let poll = &node["poll"];
+	if poll.is_object() {
+		let options: Vec<Value> = poll["options"]
+			.as_array()
+			.into_iter()
+			.flatten()
+			.map(|option| json_value!({ "id": option["id"], "text": option["text"], "vote_count": option["voteCount"] }))
+			.collect();
+		data["poll_data"] = json_value!({
+			"options": options,
+			"total_vote_count": poll["totalVoteCount"],
+			"voting_end_timestamp": timestamp(&poll["votingEndsAt"]).map(|t| t * 1000.0),
+		});
+	}
+
+	let crosspost = &node["crosspostRoot"]["post"];
+	if crosspost["id"].is_string() {
+		data["crosspost_parent_list"] = json_value!([convert(crosspost)["data"]]);
+	}
+
+	json_value!({ "kind": "t3", "data": data })
+}
+
+async fn subreddit_feed_page(sub: &str, sort: &str, range: Option<&str>, after: &str) -> Result<(Vec<Value>, String), String> {
+	let mut variables = json_value!({
+		"subredditName": sub,
+		"sort": sort,
+		"pageSize": PAGE_SIZE,
+		"includeSubredditInPosts": true,
+	});
+	if let Some(range) = range {
+		variables["range"] = range.into();
+	}
+	if !after.is_empty() {
+		variables["after"] = to_cursor(after).into();
+	}
+	let response = query_op("SubredditFeedElements", SUBREDDIT_FEED_HASH, &variables).await?;
+	let feed = &response["data"]["postFeed"];
+	if feed["__typename"] == "UnavailableSubreddit" {
+		return Err(format!("r/{sub} is unavailable"));
+	}
+	if feed["__typename"] != "Subreddit" {
+		return Err(format!("r/{sub} doesn't exist"));
+	}
+	let elements = &feed["elements"];
+	let posts = elements["edges"]
+		.as_array()
+		.into_iter()
+		.flatten()
+		.filter_map(|edge| {
+			let node = &edge["node"];
+			node["id"].as_str().filter(|id| id.starts_with("t3_")).map(|_| convert(node))
+		})
+		.collect();
+	Ok((posts, next_cursor(elements)))
+}
+
+fn decode_combined_cursor(raw: &str) -> HashMap<String, String> {
+	URL_SAFE_NO_PAD
+		.decode(raw)
+		.ok()
+		.and_then(|bytes| String::from_utf8(bytes).ok())
+		.map(|text| {
+			text
+				.split(',')
+				.filter_map(|pair| pair.split_once(':').map(|(key, value)| (key.to_string(), value.to_string())))
+				.collect()
+		})
+		.unwrap_or_default()
+}
+
+async fn combined_feed(path: &str, subs: &[String], sort: &str) -> Result<Value, String> {
+	let sort_upper = sort.to_uppercase();
+	let range = param(path, "t").filter(|t| !t.is_empty()).map(|t| t.to_uppercase());
+	let cursors = decode_combined_cursor(&param(path, "after").unwrap_or_default());
+	let mut feeds: Vec<(String, Vec<Value>, String)> = Vec::new();
+	for sub in subs {
+		let after = cursors.get(sub).cloned().unwrap_or_default();
+		let (posts, next) = subreddit_feed_page(sub, &sort_upper, range.as_deref(), &after).await?;
+		feeds.push((sub.clone(), posts, next));
+	}
+
+	let mut children: Vec<Value>;
+	if sort_upper == "NEW" {
+		children = feeds.iter().flat_map(|(_, posts, _)| posts.iter().cloned()).collect();
+		children.sort_by(|a, b| {
+			b["data"]["created_utc"]
+				.as_f64()
+				.unwrap_or_default()
+				.total_cmp(&a["data"]["created_utc"].as_f64().unwrap_or_default())
+		});
+	} else {
+		let max_len = feeds.iter().map(|(_, posts, _)| posts.len()).max().unwrap_or(0);
+		children = Vec::new();
+		for i in 0..max_len {
+			for (_, posts, _) in &feeds {
+				if let Some(post) = posts.get(i) {
+					children.push(post.clone());
+				}
+			}
+		}
+	}
+	let mut seen = HashSet::new();
+	children.retain(|post| post["data"]["name"].as_str().map_or(true, |name| seen.insert(name.to_string())));
+
+	let cursor_pairs: Vec<String> = feeds
+		.into_iter()
+		.filter(|(_, _, next)| !next.is_empty())
+		.map(|(sub, _, next)| format!("{sub}:{next}"))
+		.collect();
+	let after = if cursor_pairs.is_empty() {
+		String::new()
+	} else {
+		URL_SAFE_NO_PAD.encode(cursor_pairs.join(","))
+	};
+	let mut result = listing(children);
+	result["data"]["after"] = if after.is_empty() { Value::Null } else { after.into() };
+	Ok(result)
+}
+
+async fn all_feed(path: &str, sort: &str) -> Result<Value, String> {
+	let page = if sort.eq_ignore_ascii_case("new") { "new" } else { "rising" };
+	let mut query = String::from("raw_json=1");
+	if let Some(after) = param(path, "after").filter(|a| !a.is_empty()) {
+		query.push('&');
+		query.push_str(&url::form_urlencoded::Serializer::new(String::new()).append_pair("after", &after).finish());
+	}
+	crate::client::json(format!("/{page}.json?{query}"), false).await
 }
 
 #[cfg(test)]
