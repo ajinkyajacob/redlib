@@ -31,6 +31,7 @@ const USER_PROFILE_HASH: &str = "a05c628c5469c6b107c85988a8b1d0b79a2e7b6150ebd3a
 const SUBREDDIT_INFO_HASH: &str = "8c1815b07b762aee3c086cc84306f14b3907018e9ee152046c8e4d08ad4c7b88";
 const SUBREDDIT_WIKI_HASH: &str = "32f9314683f033a76812f772bbba771958760286c5cd28c558071a3ff4eb231f";
 const SUBREDDIT_FEED_HASH: &str = "97046e2a48050f10a507db354a8da60955ffccb586dcf63163bdfc6610d5cf7a";
+const POPULAR_FEED_HASH: &str = "728c0f9a4d12c17b8cffe07669bb1a8770b0f2ec0c84e040485f8fad2d9c417f";
 const COMMENT_COUNT: u32 = 200;
 const MAX_DEPTH: u32 = 10;
 const PAGE_SIZE: usize = 25;
@@ -536,6 +537,7 @@ fn table(node: &Value, media: &Value) -> String {
 
 static WIKI_PATH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^/r/([^/]+)/wiki/(.+)\.json$").unwrap());
 static COMBINED_PATH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^/r/([^/]+)/(new|rising)\.json$").unwrap());
+static POPULAR_PATH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^/r/popular/(new|rising)\.json$").unwrap());
 static HEADING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<h([1-6])>(.*?)</h[1-6]>").unwrap());
 static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[^>]*>").unwrap());
 
@@ -552,6 +554,10 @@ pub fn route_extra(path: String, _quarantine: bool) -> Boxed<Option<Result<Value
 			let sub = caps[1].to_string();
 			let page = caps[2].to_string();
 			return Some(wiki(&sub, &page).await);
+		}
+		if let Some(caps) = POPULAR_PATH.captures(&route) {
+			let sort = caps[1].to_string();
+			return Some(popular_feed(&path, &sort).await);
 		}
 		if let Some(caps) = COMBINED_PATH.captures(&route) {
 			let raw = caps[1].replace("%2B", "+").replace("%2b", "+");
@@ -879,6 +885,34 @@ async fn subreddit_feed_page(sub: &str, sort: &str, range: Option<&str>, after: 
 		})
 		.collect();
 	Ok((posts, next_cursor(elements)))
+}
+
+async fn popular_feed(path: &str, sort: &str) -> Result<Value, String> {
+	let sort_upper = sort.to_uppercase();
+	let range = param(path, "t").filter(|t| !t.is_empty()).map(|t| t.to_uppercase());
+	let after = param(path, "after").unwrap_or_default();
+	let mut variables = json_value!({ "sort": sort_upper, "pageSize": PAGE_SIZE });
+	if let Some(range) = &range {
+		variables["range"] = range.as_str().into();
+	}
+	if !after.is_empty() {
+		variables["after"] = to_cursor(&after).into();
+	}
+	let response = query_op("PopularFeedElements", POPULAR_FEED_HASH, &variables).await?;
+	let elements = &response["data"]["popular"]["elements"];
+	let posts = elements["edges"]
+		.as_array()
+		.into_iter()
+		.flatten()
+		.filter_map(|edge| {
+			let node = &edge["node"]["postInfo"];
+			node["id"].as_str().filter(|id| id.starts_with("t3_")).map(|_| convert(node))
+		})
+		.collect();
+	let after = next_cursor(elements);
+	let mut result = listing(posts);
+	result["data"]["after"] = if after.is_empty() { Value::Null } else { after.into() };
+	Ok(result)
 }
 
 fn decode_combined_cursor(raw: &str) -> HashMap<String, String> {
