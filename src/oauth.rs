@@ -224,7 +224,13 @@ impl OauthBackend for MobileSpoofAuth {
 			.ok()
 			.map(|value| value.trim().to_string())
 			.filter(|value| !value.is_empty())
-			.map(|value| if value.starts_with("reddit_session=") { value } else { format!("reddit_session={value}") });
+			.map(|value| {
+				if value.starts_with("reddit_session=") {
+					value
+				} else {
+					format!("reddit_session={value}")
+				}
+			});
 
 		// Construct URL for OAuth token
 		let url = match session {

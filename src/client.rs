@@ -91,7 +91,11 @@ pub fn build_client() -> WreqClient {
 	if let Ok(cookie) = std::env::var("REDLIB_REDDIT_COOKIE") {
 		let cookie = cookie.trim();
 		if !cookie.is_empty() {
-			let value = if cookie.starts_with("reddit_session=") { cookie.to_owned() } else { format!("reddit_session={cookie}") };
+			let value = if cookie.starts_with("reddit_session=") {
+				cookie.to_owned()
+			} else {
+				format!("reddit_session={cookie}")
+			};
 			match wreq_header::HeaderValue::from_str(&value) {
 				Ok(value) => {
 					headers.insert(wreq_header::COOKIE, value);
