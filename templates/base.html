@@ -36,6 +36,10 @@
 		{% if prefs.wide == "on" %} wide{% endif %}
 		{% if prefs.theme != "system" %} {{ prefs.theme }}{% endif %}
 		{% if prefs.fixed_navbar == "on" %} fixed_navbar{% endif %}">
+		{% let stale_age = crate::stale::served_age() %}
+		{% if let Some(age) = stale_age %}
+		<div class="stale_banner" role="alert">Reddit is refusing requests. Showing this page from {{ age }}.</div>
+		{% endif %}
 		<!-- NAVIGATION BAR -->
 		<nav class="
 			{% if prefs.fixed_navbar == "on" %} fixed_navbar{% endif %}">

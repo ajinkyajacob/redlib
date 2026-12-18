@@ -127,6 +127,10 @@ impl InstanceInfo {
 				["SFW only", &convert(&self.config.sfw_only)],
 				["Pushshift frontend", &convert(&self.config.pushshift)],
 				["RSS enabled", &convert(&self.config.enable_rss)],
+				["GraphQL enabled", &convert(&self.config.enable_gql)],
+				["Scrape fallback", &convert(&self.config.enable_scrape_fallback)],
+				["Stale cache MiB", &convert(&self.config.stale_cache_mb)],
+				["Stale cache max age (min)", &convert(&self.config.stale_cache_max_age)],
 				["Full URL", &convert(&self.config.full_url)],
 				["Remove default feeds", &convert(&self.config.default_remove_default_feeds)],
 				//TODO: fallback to crate::config::DEFAULT_PUSHSHIFT_FRONTEND
@@ -169,6 +173,10 @@ impl InstanceInfo {
 				SFW only: {:?}\n
 				Pushshift frontend: {:?}\n
 				RSS enabled: {:?}\n
+				GraphQL enabled: {:?}\n
+				Scrape fallback: {:?}\n
+				Stale cache MiB: {:?}\n
+				Stale cache max age (min): {:?}\n
 				Full URL: {:?}\n
 				Remove default feeds: {:?}\n
                 Config:\n
@@ -196,6 +204,10 @@ impl InstanceInfo {
 					self.compile_mode,
 					self.config.sfw_only,
 					self.config.enable_rss,
+					self.config.enable_gql,
+					self.config.enable_scrape_fallback,
+					self.config.stale_cache_mb,
+					self.config.stale_cache_max_age,
 					self.config.full_url,
 					self.config.default_remove_default_feeds,
 					self.config.pushshift,

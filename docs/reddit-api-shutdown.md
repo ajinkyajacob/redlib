@@ -57,12 +57,22 @@ Known residual JSON/session dependency:
   `/rising.json` through the session-scoped token (`AllFeedSdui` is dead).
 - `/r/all` for other sorts uses the `/r/all%2B` JSON mapping.
 - If one of these or an uncovered operation fails, the JSON fallback is tried;
-  if both are gone, add an HTML/session fallback (see Phase 2 below).
+  if both are gone, the logged-out HTML scrape fallback serves combined/r/all
+  feeds and comment trees (disabled with `REDLIB_ENABLE_SCRAPE_FALLBACK=off`).
 
 ## Fallback and configuration
 
 - `REDLIB_ENABLE_GQL` (default `on`): set to `off`, `false`, or `0` to bypass
   GraphQL and use the JSON API only.
+- `REDLIB_ENABLE_SCRAPE_FALLBACK` (default `on`): set to `off`, `false`, or `0`
+  to disable the logged-out HTML scrape fallback for comments and combined/r/all
+  feeds.
+- `REDLIB_STALE_CACHE_MB` (default `32`) and `REDLIB_STALE_CACHE_MAX_AGE`
+  (minutes, default `360`): RAM budget and maximum age of the last-good
+  response cache. A successful response on any read-only page is kept; if
+  Reddit then refuses or fails with an upstream error, the last good copy is
+  served with a banner saying how old it is. Domain errors (private, banned,
+  gated, quarantined, missing post) are never served from stale cache.
 - On a covered path, a GraphQL infrastructure/operation failure logs a warning
   and falls back to the existing JSON route. The affected route category enters
   a 5-minute cooldown so a stale persisted hash does not double every request.
@@ -113,14 +123,17 @@ A listing stops rendering with an error page, or `client::json` returns a 403
 with Reddit's "blocked" body. Check the app log for `GraphQL route failed for`
 warnings to distinguish a stale persisted hash from a JSON-only failure.
 
-## Phase 2 contingencies (not implemented yet)
+## Phase 2 contingencies
 
-If GraphQL hashes become unstable or JSON fallback disappears, borrow selectively
-from active forks (do not merge their whole architecture):
+The two highest-value safety nets are now implemented:
 
-- Nightalb-style `scraped` fallback: shreddit comment fragments and old-listing
-  HTML (requires a parser and careful link rewriting).
+- `src/scraped.rs`: logged-out HTML fallback for comment trees (shreddit
+  fragments) and combined/r/all listing feeds (old listing page IDs + `/by_id`).
+- `src/stale.rs`: bounded RAM cache of the last good response for read-only
+  pages during upstream outages, with a "how old" banner.
+
+Still deferred if GraphQL hashes become unstable or JSON fallback disappears:
+
 - Session-cookie pool / cookie-file rotation for logged-in JSON and GraphQL.
-- Stale cache for read-only pages during upstream outages.
 
-These would be added behind the same `route_extra`/`client::json` seam.
+These remain behind the same `route_extra`/`client::json` seam.

@@ -418,6 +418,10 @@ Assign a default value for each instance-specific setting by passing environment
 | `PUSHSHIFT_FRONTEND`      | String          | `ihsoyct.github.io` | Allows the server to set the Pushshift frontend to be used with "removed" links.                          |
 | `PORT`                    | Integer 0-65535 | `8080`                 | The **internal** port Redlib listens on.                                                                  |
 | `ENABLE_RSS`              | `["on", "off"]` | `off`                  | Enables RSS feed generation.                                                                              |
+| `ENABLE_GQL`              | `["on", "off"]` | `on`                   | Tries Reddit's Android GraphQL operations before the JSON API. Set to `off` to use JSON only.             |
+| `ENABLE_SCRAPE_FALLBACK`  | `["on", "off"]` | `on`                   | Allows logged-out HTML scraping for comments and combined/r/all feeds when GraphQL and JSON both fail.     |
+| `STALE_CACHE_MB`          | Integer         | `32`                   | RAM budget for the last-good response cache. Set to `0` to disable it.                                    |
+| `STALE_CACHE_MAX_AGE`     | Integer         | `360`                  | Maximum age, in minutes, of cached responses served while Reddit is unavailable.                          |
 | `FULL_URL`                | String          | (empty)                | Allows for proper URLs (for now, only needed by RSS)                                                      |
 | `API_TOKEN`               | String          | (empty)                | Enables the read-only `/api/v1` JSON API and the `/mcp` listener. Unset disables both.                  |
 | `MCP_HTTP_PORT`           | Integer 0-65535 or `off` | `9090`         | Port for the MCP Streamable HTTP listener. Only active when `REDLIB_API_TOKEN` is set.                    |

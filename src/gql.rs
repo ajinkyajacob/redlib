@@ -5,7 +5,7 @@
 //! https://github.com/polak14/redlib/commit/a63460b4ac29c27401e3e2aaab34b68dca02991e
 //! The RTJSON renderer and comment conversion retain that implementation's design.
 
-use crate::client::{json, CLIENT, OAUTH_CLIENT};
+use crate::client::{error_is_upstream, json_fresh, CLIENT, OAUTH_CLIENT};
 use crate::utils::{format_url, param};
 use base64::{
 	engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
@@ -50,8 +50,19 @@ const RANGES: [&str; 6] = ["hour", "day", "week", "month", "year", "all"];
 /// A Redditor's profile. The anonymous `/user/{name}/about.json` endpoint
 /// answers 403, so user pages read the same GraphQL surface the app uses.
 /// `Ok(None)` means Reddit has no Redditor by that name.
-#[cached(size = 200, time = 60, result = true)]
 pub async fn user(name: String) -> Result<Option<Value>, String> {
+	let key = format!("gql:user:{name}");
+	match user_fresh(name).await {
+		Ok(Some(info)) => Ok(Some(info)),
+		Ok(None) => Ok(None),
+		Err(e) if error_is_upstream(&e) => crate::stale::load(&key, false).map_or_else(|| Err(e), |info| Ok(Some(info))),
+		Err(e) => Err(e),
+	}
+}
+
+#[cached(size = 200, time = 60, result = true)]
+async fn user_fresh(name: String) -> Result<Option<Value>, String> {
+	let key = format!("gql:user:{name}");
 	let body = json_value!({
 	 "operationName": "UserProfile",
 	 "variables": { "name": name, "includePremiumAvatarTreatment": false },
@@ -62,15 +73,28 @@ pub async fn user(name: String) -> Result<Option<Value>, String> {
 	if info.is_null() {
 		return Ok(None);
 	}
-	Ok(Some(info.clone()))
+	let info = info.clone();
+	crate::stale::store(&key, false, &info);
+	Ok(Some(info))
 }
 
 /// Subreddit metadata. `/r/{name}/about.json` still answers, but no longer
 /// reports active users, so the sidebar's numbers come from the operation the
 /// Android client uses. `Ok(None)` means the JSON endpoint should answer
 /// instead (unknown, banned, quarantined or multi-subreddit names).
-#[cached(size = 200, time = 60, result = true)]
 pub async fn subreddit(name: String) -> Result<Option<Value>, String> {
+	let key = format!("gql:subreddit:{name}");
+	match subreddit_fresh(name).await {
+		Ok(Some(info)) => Ok(Some(info)),
+		Ok(None) => Ok(None),
+		Err(e) if error_is_upstream(&e) => crate::stale::load(&key, false).map_or_else(|| Err(e), |info| Ok(Some(info))),
+		Err(e) => Err(e),
+	}
+}
+
+#[cached(size = 200, time = 60, result = true)]
+async fn subreddit_fresh(name: String) -> Result<Option<Value>, String> {
+	let key = format!("gql:subreddit:{name}");
 	let body = json_value!({
 	 "operationName": "SubredditInfoByName",
 	 "variables": {
@@ -86,39 +110,70 @@ pub async fn subreddit(name: String) -> Result<Option<Value>, String> {
 	if info.is_null() || info["__typename"] != "Subreddit" {
 		return Ok(None);
 	}
-	Ok(Some(info.clone()))
+	let info = info.clone();
+	crate::stale::store(&key, false, &info);
+	Ok(Some(info))
 }
 
 /// Preserve the existing two-Listing response consumed by post::item. Fetch
 /// metadata first, so missing/private/quarantined posts retain their API errors.
+/// Falls back to Reddit's JSON comments API and then logged-out shreddit HTML;
+/// when Reddit is blocked, the caller's stale cache can serve the last good copy.
 ///
 /// Entries hold a whole thread payload (tens to hundreds of KB, much more for a
 /// large thread), so the count is deliberately small: the cache exists to absorb
 /// the burst of requests a page load generates, not to be a store.
-#[cached(size = 20, time = 30, result = true)]
 pub async fn thread(path: String, quarantine: bool) -> Result<Value, String> {
+	match thread_fresh(path.clone(), quarantine).await {
+		Ok(value) => Ok(value),
+		Err(msg) if error_is_upstream(&msg) => crate::stale::load(&path, quarantine).ok_or(msg),
+		Err(msg) => Err(msg),
+	}
+}
+
+#[cached(size = 20, time = 30, result = true)]
+async fn thread_fresh(path: String, quarantine: bool) -> Result<Value, String> {
+	let loads = crate::stale::load_count();
 	let (id, path_comment) = parse_path(&path).ok_or("Invalid post path")?;
 	// Callers that know the focused comment (the web routes, the REST API and the MCP
 	// tool) pass it as `comment=`, so a title segment can never be mistaken for an id.
 	let comment_id = focused_comment(&path).or(path_comment);
-	let post = json(format!("/by_id/t3_{id}.json?raw_json=1"), quarantine).await?;
+	let post = json_fresh(format!("/by_id/t3_{id}.json?raw_json=1"), quarantine).await?;
 	let metadata = post["data"]["children"].as_array().and_then(|p| p.first()).ok_or("Post not found")?;
 	let sort = param(&path, "sort")
 		.filter(|s| !s.is_empty())
 		.or_else(|| metadata["data"]["suggested_sort"].as_str().filter(|s| sort_type(s).is_some()).map(str::to_owned))
 		.unwrap_or_else(|| "confidence".to_string());
-	let variables = variables(&id, comment_id.as_deref(), &path, &sort)?;
+
+	let comments = match gql_comments(&id, comment_id.as_deref(), &path, &sort).await {
+		Ok(comments) => comments,
+		Err(e) if !error_is_upstream(&e) => return Err(e),
+		Err(gql_error) => fallback_comments(&path, metadata, &id, comment_id.as_deref(), &sort, quarantine, gql_error).await?,
+	};
+	let mut comments = comments;
+	if comments["data"]["sort"].is_null() {
+		comments["data"]["sort"] = if sort == "best" { "confidence".into() } else { sort.clone().into() };
+	}
+	let value = json_value!([post, comments]);
+	if crate::stale::load_count() == loads {
+		crate::stale::store(&path, quarantine, &value);
+	}
+	Ok(value)
+}
+
+async fn gql_comments(id: &str, comment_id: Option<&str>, path: &str, sort: &str) -> Result<Value, String> {
+	let variables = variables(id, comment_id, path, sort)?;
 	let body = json_value!({
 	 "operationName": "PostComments", "variables": variables,
 	 "extensions": { "persistedQuery": { "version": 1, "sha256Hash": POST_COMMENTS_HASH } }
 	});
 	let response = query(&body).await?;
-	let mut comments = comment_listing(&response, &id)?;
+	let mut comments = comment_listing(&response, id)?;
 	if let Some(comment_id) = comment_id {
-		let context = param(&path, "context").and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
-		if context > 0 && param(&path, "cursor").is_none() {
+		let context = param(path, "context").and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+		if context > 0 && param(path, "cursor").is_none() {
 			let children = comments["data"]["children"].as_array().ok_or("Invalid comments listing")?;
-			let (mut depth, mut focused) = focused_branch(children, &comment_id).ok_or("Comment not found")?;
+			let (mut depth, mut focused) = focused_branch(children, comment_id).ok_or("Comment not found")?;
 			while depth > context {
 				focused = focused["data"]["replies"]["data"]["children"][0].take();
 				depth -= 1;
@@ -127,7 +182,32 @@ pub async fn thread(path: String, quarantine: bool) -> Result<Value, String> {
 		}
 	}
 	comments["data"]["sort"] = if sort == "best" { "confidence".into() } else { sort.into() };
-	Ok(json_value!([post, comments]))
+	Ok(comments)
+}
+
+async fn fallback_comments(path: &str, metadata: &Value, id: &str, comment_id: Option<&str>, sort: &str, quarantine: bool, gql_error: String) -> Result<Value, String> {
+	let json_error = match json_fresh(path.to_string(), quarantine).await {
+		Ok(value) if value.as_array().is_some_and(|value| value.len() >= 2 && value[1]["data"]["children"].is_array()) => return Ok(value[1].clone()),
+		Ok(_) => "Failed to parse page JSON data: invalid thread response".to_string(),
+		Err(e) => e,
+	};
+	if !error_is_upstream(&json_error) {
+		return Err(json_error);
+	}
+	if crate::config::enable_scrape_fallback() {
+		let subreddit = metadata["data"]["subreddit"].as_str().unwrap_or_default();
+		let cursor = param(path, "cursor");
+		let context = param(path, "context").and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+		let focus = if cursor.is_none() { comment_id } else { None };
+		match crate::scraped::thread_comments(subreddit, id, focus, sort, context, cursor.as_deref()).await {
+			Ok(mut comments) => {
+				comments["data"]["sort"] = if sort == "best" { "confidence".into() } else { sort.into() };
+				return Ok(comments);
+			}
+			Err(e) => log::warn!("Scraped comment fallback failed for {path}: {e} (GraphQL: {gql_error})"),
+		}
+	}
+	Err(json_error)
 }
 
 fn sort_type(sort: &str) -> Option<&'static str> {
@@ -658,9 +738,7 @@ pub fn route_extra(path: String, quarantine: bool) -> Boxed<Option<Result<Value,
 			return Some(result);
 		}
 
-		let Some(caps) = SUBREDDIT_PATH.captures(&route) else {
-			return None;
-		};
+		let caps = SUBREDDIT_PATH.captures(&route)?;
 		let raw = caps[1].replace("%2B", "+").replace("%2b", "+");
 		let action = &caps[2];
 		if action == "search" {
@@ -1510,7 +1588,7 @@ async fn combined_feed(path: &str, subs: &[String], sort: &str) -> Result<Value,
 		}
 	}
 	let mut seen = HashSet::new();
-	children.retain(|post| post["data"]["name"].as_str().map_or(true, |name| seen.insert(name.to_string())));
+	children.retain(|post| post["data"]["name"].as_str().is_none_or(|name| seen.insert(name.to_string())));
 
 	let cursor_pairs: Vec<String> = feeds
 		.into_iter()
@@ -1534,7 +1612,7 @@ async fn all_feed(path: &str, sort: &str) -> Result<Value, String> {
 		query.push('&');
 		query.push_str(&url::form_urlencoded::Serializer::new(String::new()).append_pair("after", &after).finish());
 	}
-	crate::client::json(format!("/{page}.json?{query}"), false).await
+	crate::client::json_fresh(format!("/{page}.json?{query}"), false).await
 }
 
 #[cfg(test)]

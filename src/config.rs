@@ -106,6 +106,15 @@ pub struct Config {
 	#[serde(rename = "REDLIB_ENABLE_GQL")]
 	pub(crate) enable_gql: Option<String>,
 
+	#[serde(rename = "REDLIB_ENABLE_SCRAPE_FALLBACK")]
+	pub(crate) enable_scrape_fallback: Option<String>,
+
+	#[serde(rename = "REDLIB_STALE_CACHE_MB")]
+	pub(crate) stale_cache_mb: Option<String>,
+
+	#[serde(rename = "REDLIB_STALE_CACHE_MAX_AGE")]
+	pub(crate) stale_cache_max_age: Option<String>,
+
 	#[serde(rename = "REDLIB_FULL_URL")]
 	pub(crate) full_url: Option<String>,
 
@@ -158,6 +167,9 @@ impl Config {
 			pushshift: parse("REDLIB_PUSHSHIFT_FRONTEND"),
 			enable_rss: parse("REDLIB_ENABLE_RSS"),
 			enable_gql: parse("REDLIB_ENABLE_GQL"),
+			enable_scrape_fallback: parse("REDLIB_ENABLE_SCRAPE_FALLBACK"),
+			stale_cache_mb: parse("REDLIB_STALE_CACHE_MB"),
+			stale_cache_max_age: parse("REDLIB_STALE_CACHE_MAX_AGE"),
 			full_url: parse("REDLIB_FULL_URL"),
 			default_remove_default_feeds: parse("REDLIB_DEFAULT_REMOVE_DEFAULT_FEEDS"),
 		}
@@ -189,6 +201,9 @@ fn get_setting_from_config(name: &str, config: &Config) -> Option<String> {
 		"REDLIB_PUSHSHIFT_FRONTEND" => config.pushshift.clone(),
 		"REDLIB_ENABLE_RSS" => config.enable_rss.clone(),
 		"REDLIB_ENABLE_GQL" => config.enable_gql.clone(),
+		"REDLIB_ENABLE_SCRAPE_FALLBACK" => config.enable_scrape_fallback.clone(),
+		"REDLIB_STALE_CACHE_MB" => config.stale_cache_mb.clone(),
+		"REDLIB_STALE_CACHE_MAX_AGE" => config.stale_cache_max_age.clone(),
 		"REDLIB_FULL_URL" => config.full_url.clone(),
 		"REDLIB_DEFAULT_REMOVE_DEFAULT_FEEDS" => config.default_remove_default_feeds.clone(),
 		_ => None,
@@ -202,10 +217,29 @@ pub fn get_setting(name: &str) -> Option<String> {
 
 /// Whether GraphQL-backed paths should be tried before the JSON API.
 pub fn enable_gql() -> bool {
-	match get_setting("REDLIB_ENABLE_GQL") {
+	enabled_by_default("REDLIB_ENABLE_GQL")
+}
+
+/// Whether the logged-out HTML scrape fallback is enabled.
+pub fn enable_scrape_fallback() -> bool {
+	enabled_by_default("REDLIB_ENABLE_SCRAPE_FALLBACK")
+}
+
+fn enabled_by_default(name: &str) -> bool {
+	match get_setting(name) {
 		Some(val) => !matches!(val.to_lowercase().as_str(), "off" | "false" | "0"),
 		None => true,
 	}
+}
+
+/// RAM budget for the last-good response cache, in MiB. Zero disables it.
+pub fn stale_cache_mb() -> usize {
+	get_setting("REDLIB_STALE_CACHE_MB").and_then(|val| val.trim().parse().ok()).unwrap_or(32)
+}
+
+/// Maximum age of a cached response, in minutes. Zero disables the cache.
+pub fn stale_cache_max_age_minutes() -> u64 {
+	get_setting("REDLIB_STALE_CACHE_MAX_AGE").and_then(|val| val.trim().parse().ok()).unwrap_or(360)
 }
 
 #[cfg(test)]

@@ -74,6 +74,18 @@
     "REDLIB_ENABLE_RSS": {
       "required": false
     },
+    "REDLIB_ENABLE_GQL": {
+      "required": false
+    },
+    "REDLIB_ENABLE_SCRAPE_FALLBACK": {
+      "required": false
+    },
+    "REDLIB_STALE_CACHE_MB": {
+      "required": false
+    },
+    "REDLIB_STALE_CACHE_MAX_AGE": {
+      "required": false
+    },
     "REDLIB_FULL_URL": {
       "required": false
     },

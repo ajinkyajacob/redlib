@@ -30,6 +30,15 @@
     --footer-height: 30px;
 }
 
+/* Stale data notice */
+.stale_banner {
+    padding: 8px 16px;
+    text-align: center;
+    background: var(--accent);
+    color: #fff;
+    font-size: 14px;
+}
+
 @font-face {
     font-family: "Inter";
     src: url("/Inter.var.woff2") format("woff2-variations");

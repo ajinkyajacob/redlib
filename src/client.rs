@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use wreq::dns::{Addrs, Name, Resolve, Resolving};
 use wreq::redirect::Policy;
 use wreq::{header as wreq_header, Client as WreqClient, Method, Response as WreqResponse};
-use wreq_util::{Emulation, Profile};
+use wreq_util::{Emulation, Platform, Profile};
 
 const REDDIT_URL_BASE: &str = "https://oauth.reddit.com";
 const REDDIT_URL_BASE_HOST: &str = "oauth.reddit.com";
@@ -28,11 +28,13 @@ const REDDIT_URL_BASE_HOST: &str = "oauth.reddit.com";
 const REDDIT_SHORT_URL_BASE: &str = "https://redd.it";
 const REDDIT_SHORT_URL_BASE_HOST: &str = "redd.it";
 
-const ALTERNATIVE_REDDIT_URL_BASE: &str = "https://www.reddit.com";
+pub(crate) const ALTERNATIVE_REDDIT_URL_BASE: &str = "https://www.reddit.com";
 const ALTERNATIVE_REDDIT_URL_BASE_HOST: &str = "www.reddit.com";
 const ALTERNATIVE_REDDIT_DNS_HOST: &str = "dualstack.reddit.map.fastly.net";
 
 pub static CLIENT: LazyLock<WreqClient> = LazyLock::new(build_client);
+/// A desktop browser client for logged-out reddit.com HTML pages.
+pub static DESKTOP_CLIENT: LazyLock<WreqClient> = LazyLock::new(build_desktop_client);
 
 pub static OAUTH_CLIENT: LazyLock<ArcSwap<Oauth>> = LazyLock::new(|| {
 	let client = block_on(Oauth::new());
@@ -85,6 +87,55 @@ fn gql_clear_failure(key: &str) {
 /// such as a private subreddit or a missing post.
 fn gql_error_is_infrastructure(error: &str) -> bool {
 	error.starts_with("Reddit ") || error.contains("GraphQL") || error.contains("request failed") || error.contains("invalid response")
+}
+
+fn error_head(error: &str) -> &str {
+	error.rsplit_once(" | ").map_or(error, |(head, _)| head).trim()
+}
+
+/// Whether an error is Reddit's real answer (not found, private, banned, …).
+pub(crate) fn error_is_domain(error: &str) -> bool {
+	let head = error_head(error);
+	matches!(
+		head,
+		"private" | "banned" | "gated" | "quarantined" | "suspended" | "Post not found" | "No posts found" | "Comment not found"
+	) || head.starts_with("Invalid ")
+		|| head.starts_with("Unsupported ")
+		|| head.starts_with("no Redditor named ")
+		|| (head.starts_with("r/")
+			&& (head.ends_with("is unavailable")
+				|| head.ends_with("doesn't exist")
+				|| head.contains(" is gated")
+				|| head.contains(" is quarantined")
+				|| head.contains(" is private")
+				|| head.contains(" has been banned")))
+		|| (head.starts_with("u/") && head.ends_with("doesn't exist"))
+}
+
+/// Whether an error is an upstream transport/operation failure that a stale
+/// copy or another fallback may recover from.
+pub(crate) fn error_is_upstream(error: &str) -> bool {
+	if error_is_domain(error) {
+		return false;
+	}
+	let head = error_head(error);
+	let lower = head.to_lowercase();
+	head.starts_with("Reddit ")
+		|| head.starts_with("Failed to parse page JSON data")
+		|| head.starts_with("Failed receiving body")
+		|| head.starts_with("Couldn't send request")
+		|| head.starts_with("DynamicSearch returned")
+		|| lower.contains("graphql")
+		|| lower.contains("invalid response")
+		|| lower.contains("request failed")
+		|| lower.contains("rate limit")
+		|| lower.contains("too many requests")
+		|| lower.contains("oauth")
+		|| lower.contains("unauthorized")
+		|| lower.contains("timed out")
+		|| lower.contains("connection")
+		|| lower.contains("dns")
+		|| lower.contains("outage")
 }
 
 const URL_PAIRS: [(&str, &str); 2] = [
@@ -160,6 +211,20 @@ pub fn build_client() -> WreqClient {
 	WreqClient::builder()
 		.emulation(emulation)
 		.default_headers(headers)
+		.redirect(Policy::none())
+		.dns_resolver(RedditDnsResolver)
+		.connect_timeout(CONNECT_TIMEOUT)
+		.read_timeout(READ_TIMEOUT)
+		.build()
+		.expect("Should always be able to build a client")
+}
+
+/// Builds the logged-out desktop client Reddit serves HTML pages to.
+pub fn build_desktop_client() -> WreqClient {
+	info!("Building wreq desktop client for logged-out HTML");
+	let emulation = Emulation::builder().profile(Profile::Safari26_4).platform(Platform::MacOS).build();
+	WreqClient::builder()
+		.emulation(emulation)
 		.redirect(Policy::none())
 		.dns_resolver(RedditDnsResolver)
 		.connect_timeout(CONNECT_TIMEOUT)
@@ -487,30 +552,92 @@ fn upstream_status_message(status: u16, detail: &str) -> Option<String> {
 	}
 }
 
-/// Make a request to a Reddit API and parse the JSON response
-#[cached(size = 100, time = 30, result = true)]
+/// Make a request to a Reddit API and parse the JSON response, serving the
+/// last good copy from the stale RAM cache when Reddit is blocked or down.
 pub async fn json(path: String, quarantine: bool) -> Result<Value, String> {
+	let result = json_fresh(path.clone(), quarantine).await;
+	with_stale(&path, quarantine, result)
+}
+
+fn with_stale(path: &str, quarantine: bool, result: Result<Value, String>) -> Result<Value, String> {
+	match result {
+		Ok(value) => Ok(value),
+		Err(msg) if error_is_upstream(&msg) => crate::stale::load(path, quarantine).ok_or(msg),
+		Err(msg) => Err(msg),
+	}
+}
+
+/// Fresh GraphQL and JSON API responses, cached for 30 seconds, without the
+/// logged-out HTML scrape fallback. Returns an error Reddit really answered
+/// (domain) or an upstream failure.
+#[cached(size = 100, time = 30, result = true)]
+pub(crate) async fn json_backends(path: String, quarantine: bool) -> Result<Value, String> {
+	let original = path;
+	let loads = crate::stale::load_count();
 	if crate::config::enable_gql() {
-		let key = gql_route_key(&path);
+		let key = gql_route_key(&original);
 		if !gql_in_cooldown(&key) {
-			if let Some(result) = crate::gql::route_extra(path.clone(), quarantine).await {
+			if let Some(result) = crate::gql::route_extra(original.clone(), quarantine).await {
 				match result {
 					Ok(value) => {
 						gql_clear_failure(&key);
+						if crate::stale::load_count() == loads {
+							crate::stale::store(&original, quarantine, &value);
+						}
 						return Ok(value);
 					}
 					Err(e) => {
 						if gql_error_is_infrastructure(&e) {
-							warn!("GraphQL route failed for {path}: {e}; falling back to JSON");
+							warn!("GraphQL route failed for {original}: {e}; falling back to JSON");
 							gql_mark_failure(&key);
 						} else {
-							trace!("GraphQL route declined {path} ({e}); falling back to JSON");
+							trace!("GraphQL route declined {original} ({e}); falling back to JSON");
 						}
 					}
 				}
 			}
 		}
 	}
+
+	match json_api(original.clone(), quarantine).await {
+		Ok(value) => {
+			if crate::stale::load_count() == loads {
+				crate::stale::store(&original, quarantine, &value);
+			}
+			Ok(value)
+		}
+		Err(msg) => Err(msg),
+	}
+}
+
+/// `json_backends` plus the logged-out HTML scrape fallback for combined/r/all
+/// feeds, cached for 30 seconds.
+#[cached(size = 100, time = 30, result = true)]
+pub(crate) async fn json_fresh(path: String, quarantine: bool) -> Result<Value, String> {
+	let original = path.clone();
+	let loads = crate::stale::load_count();
+	match json_backends(path, quarantine).await {
+		Ok(value) => Ok(value),
+		Err(msg) => {
+			if crate::config::enable_scrape_fallback() && error_is_upstream(&msg) {
+				match crate::scraped::listing(&original, quarantine).await {
+					Ok(Some(value)) => {
+						if crate::stale::load_count() == loads {
+							crate::stale::store(&original, quarantine, &value);
+						}
+						return Ok(value);
+					}
+					Ok(None) => {}
+					Err(e) => warn!("Scraped listing fallback failed for {original}: {e}"),
+				}
+			}
+			Err(msg)
+		}
+	}
+}
+
+/// The JSON API path, with the `/r/all` rewrite, without any fallbacks.
+async fn json_api(path: String, quarantine: bool) -> Result<Value, String> {
 	// Reddit answers /r/all with 403, but still serves the same feed as the
 	// multireddit /r/all%2B. A bare `+` reads as a space and gets a fixed copy
 	// of r/popular's first page.
@@ -828,5 +955,112 @@ mod tests {
 		let link = json("/r/drugs/about.json?raw_json=1".into(), false).await;
 		assert!(link.is_err());
 		assert_eq!(link, Err("gated".into()));
+	}
+
+	#[test]
+	fn test_gql_route_keys_group_by_surface() {
+		assert_eq!(gql_route_key("/by_id/t3_abc.json?raw_json=1"), "by_id");
+		assert_eq!(gql_route_key("/r/rust/duplicates/abc.json"), "duplicates");
+		assert_eq!(gql_route_key("/user/spez/about.json"), "user");
+		assert_eq!(gql_route_key("/search.json?q=rust"), "search");
+		assert_eq!(gql_route_key("/r/rust/hot.json?raw_json=1"), "feeds");
+		assert_eq!(gql_route_key("/r/all/new.json"), "feeds");
+		assert_eq!(gql_route_key("/subreddits/search.json?q=rust"), "search");
+	}
+
+	#[test]
+	fn test_domain_errors_never_trip_cooldown_or_stale() {
+		for error in [
+			"private",
+			"banned",
+			"gated",
+			"quarantined",
+			"suspended",
+			"Post not found",
+			"No posts found",
+			"Comment not found",
+			"Invalid post path",
+			"Invalid post ID",
+			"Invalid subreddit name",
+			"Invalid user name",
+			"Invalid comments cursor",
+			"Unsupported sort: bad",
+			"r/rust doesn't exist",
+			"r/rust is unavailable",
+			"r/rust is gated, and Reddit no longer shows it to Redlib",
+			"u/nobody doesn't exist",
+			"no Redditor named nobody",
+			"Post not found | /comments/abc.json",
+			"private | /r/private/hot.json?raw_json=1",
+		] {
+			assert!(error_is_domain(error), "{error}");
+			assert!(!error_is_upstream(error), "{error}");
+			assert!(!gql_error_is_infrastructure(error), "{error}");
+		}
+	}
+
+	#[test]
+	fn test_upstream_errors_are_stale_eligible() {
+		for error in [
+			"Reddit GraphQL API error: [{\"message\":\"PersistedQueryNotFound\"}]",
+			"Reddit request failed: connection closed",
+			"Reddit request returned 503 Service Unavailable",
+			"Reddit returned no comment forest",
+			"Too many requests: Reddit returned 403: expected value at line 1 column 1 | /r/rust/hot.json",
+			"Reddit is having issues, check if there's an outage: connection reset",
+			"Reddit rate limit exceeded. Try refreshing in a few seconds.",
+			"OAuth token has expired. Please refresh the page!",
+			"Couldn't send request to Reddit: dns error | /r/rust/hot.json",
+			"Failed to parse page JSON data: expected value | /r/rust/hot.json",
+			"Failed receiving body from Reddit: timed out | /r/rust/hot.json",
+			"Got an invalid response from reddit | /r/rust/hot.json",
+			"DynamicSearch returned no results: []",
+		] {
+			assert!(error_is_upstream(error), "{error}");
+			assert!(!error_is_domain(error), "{error}");
+		}
+	}
+
+	#[test]
+	fn test_graphql_infrastructure_classification() {
+		for error in [
+			"Reddit GraphQL API error: [{\"message\":\"PersistedQueryNotFound\"}]",
+			"Reddit request failed: connection closed",
+			"Reddit request returned 503 Service Unavailable",
+			"Reddit returned no comment forest",
+			"Reddit returned an invalid response",
+			"request failed: timed out",
+		] {
+			assert!(gql_error_is_infrastructure(error), "{error}");
+		}
+		for error in ["private", "banned", "gated", "quarantined", "Post not found", "r/rust doesn't exist", "Invalid post path"] {
+			assert!(!gql_error_is_infrastructure(error), "{error}");
+		}
+	}
+
+	#[test]
+	fn test_cooldown_marks_and_clears_a_route() {
+		let key = "test-cooldown-route";
+		gql_clear_failure(key);
+		assert!(!gql_in_cooldown(key));
+		gql_mark_failure(key);
+		assert!(gql_in_cooldown(key));
+		gql_clear_failure(key);
+		assert!(!gql_in_cooldown(key));
+	}
+
+	#[test]
+	fn test_stale_fallback_serves_last_good_only_for_upstream_errors() {
+		let stale = serde_json::json!({ "data": { "children": [] } });
+		let result = tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(crate::stale::track(async {
+			crate::stale::store("/r/stale_http_test", false, &stale);
+			let upstream = with_stale("/r/stale_http_test", false, Err("Reddit returned 503 | /r/stale_http_test".into()));
+			let age = crate::stale::served_age();
+			let domain = with_stale("/r/stale_http_test", false, Err("private".into()));
+			(upstream, age, domain)
+		}));
+		assert_eq!(result.0, Ok(stale));
+		assert_eq!(result.1, Some("less than a minute ago".to_string()));
+		assert_eq!(result.2, Err("private".to_string()));
 	}
 }
