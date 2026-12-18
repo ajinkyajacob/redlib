@@ -11,11 +11,12 @@ use log::{error, info, trace, warn};
 use percent_encoding::{percent_encode, CONTROLS};
 use serde_json::Value;
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::result::Result;
 use std::sync::atomic::Ordering;
 use std::sync::atomic::{AtomicBool, AtomicU16};
-use std::sync::LazyLock;
-use std::time::Duration;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 use wreq::dns::{Addrs, Name, Resolve, Resolving};
 use wreq::redirect::Policy;
 use wreq::{header as wreq_header, Client as WreqClient, Method, Response as WreqResponse};
@@ -42,6 +43,49 @@ pub static OAUTH_CLIENT: LazyLock<ArcSwap<Oauth>> = LazyLock::new(|| {
 pub static OAUTH_RATELIMIT_REMAINING: AtomicU16 = AtomicU16::new(99);
 
 pub static OAUTH_IS_ROLLING_OVER: AtomicBool = AtomicBool::new(false);
+
+static GQL_COOLDOWNS: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+const GQL_COOLDOWN: Duration = Duration::from_secs(300);
+
+fn gql_route_key(path: &str) -> String {
+	let route = path.split('?').next().unwrap_or_default();
+	if route.starts_with("/by_id/") {
+		"by_id".to_string()
+	} else if route.contains("/duplicates/") {
+		"duplicates".to_string()
+	} else if route.starts_with("/user/") {
+		"user".to_string()
+	} else if route.contains("search") {
+		"search".to_string()
+	} else if route.starts_with("/r/") {
+		"feeds".to_string()
+	} else {
+		route.to_string()
+	}
+}
+
+fn gql_in_cooldown(key: &str) -> bool {
+	GQL_COOLDOWNS.lock().ok().and_then(|map| map.get(key).copied()).is_some_and(|until| until > Instant::now())
+}
+
+fn gql_mark_failure(key: &str) {
+	if let Ok(mut map) = GQL_COOLDOWNS.lock() {
+		map.insert(key.to_string(), Instant::now() + GQL_COOLDOWN);
+	}
+}
+
+fn gql_clear_failure(key: &str) {
+	if let Ok(mut map) = GQL_COOLDOWNS.lock() {
+		map.remove(key);
+	}
+}
+
+/// Whether an error means the GraphQL transport/operation failed (so JSON may
+/// help and the route should cool down), rather than a valid domain response
+/// such as a private subreddit or a missing post.
+fn gql_error_is_infrastructure(error: &str) -> bool {
+	error.starts_with("Reddit ") || error.contains("GraphQL") || error.contains("request failed") || error.contains("invalid response")
+}
 
 const URL_PAIRS: [(&str, &str); 2] = [
 	(ALTERNATIVE_REDDIT_URL_BASE, ALTERNATIVE_REDDIT_URL_BASE_HOST),
@@ -446,8 +490,26 @@ fn upstream_status_message(status: u16, detail: &str) -> Option<String> {
 /// Make a request to a Reddit API and parse the JSON response
 #[cached(size = 100, time = 30, result = true)]
 pub async fn json(path: String, quarantine: bool) -> Result<Value, String> {
-	if let Some(result) = crate::gql::route_extra(path.clone(), quarantine).await {
-		return result;
+	if crate::config::enable_gql() {
+		let key = gql_route_key(&path);
+		if !gql_in_cooldown(&key) {
+			if let Some(result) = crate::gql::route_extra(path.clone(), quarantine).await {
+				match result {
+					Ok(value) => {
+						gql_clear_failure(&key);
+						return Ok(value);
+					}
+					Err(e) => {
+						if gql_error_is_infrastructure(&e) {
+							warn!("GraphQL route failed for {path}: {e}; falling back to JSON");
+							gql_mark_failure(&key);
+						} else {
+							trace!("GraphQL route declined {path} ({e}); falling back to JSON");
+						}
+					}
+				}
+			}
+		}
 	}
 	// Reddit answers /r/all with 403, but still serves the same feed as the
 	// multireddit /r/all%2B. A bare `+` reads as a space and gets a fixed copy

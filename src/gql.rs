@@ -17,7 +17,8 @@ use futures_lite::future::Boxed;
 use futures_lite::FutureExt;
 use regex::Regex;
 use serde_json::{json as json_value, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -32,9 +33,19 @@ const SUBREDDIT_INFO_HASH: &str = "8c1815b07b762aee3c086cc84306f14b3907018e9ee15
 const SUBREDDIT_WIKI_HASH: &str = "32f9314683f033a76812f772bbba771958760286c5cd28c558071a3ff4eb231f";
 const SUBREDDIT_FEED_HASH: &str = "97046e2a48050f10a507db354a8da60955ffccb586dcf63163bdfc6610d5cf7a";
 const POPULAR_FEED_HASH: &str = "728c0f9a4d12c17b8cffe07669bb1a8770b0f2ec0c84e040485f8fad2d9c417f";
+const POSTS_BY_IDS_HASH: &str = "0e471495bcba33554b6c540b3cf1cae23dd5432a8b741dddc7fd6717dc2520a7";
+const DUPLICATES_HASH: &str = "bce3523d2f221bc90447c79b131eeff478eb3fa98d5cdd19a6ded37c2c046b87";
+const USER_POSTS_HASH: &str = "78a213c02a340db4a707d4bcd375ce34f733b75893379603acb4ec20388fafe6";
+const USER_COMMENTS_HASH: &str = "e1b37f521fb40af2120946b70e7fbf6a3d924db2abaf28ff2164d4cfacca28db";
+const COMMENTS_BY_IDS_HASH: &str = "51ab9f2e0eb87b6dac9aac02012ba7046049e516ec55ec442abfed0f19c6f311";
+const DYNAMIC_SEARCH_HASH: &str = "4acac653e5aac2ae2f08114d07ba7582e852464a57e324547c259ea3ef2ebd40";
 const COMMENT_COUNT: u32 = 200;
 const MAX_DEPTH: u32 = 10;
 const PAGE_SIZE: usize = 25;
+const MAX_CURSOR_LEN: usize = 8192;
+const FEED_SORTS: [&str; 6] = ["hot", "new", "top", "rising", "controversial", "best"];
+const USER_SORTS: [&str; 4] = ["new", "hot", "top", "controversial"];
+const RANGES: [&str; 6] = ["hour", "day", "week", "month", "year", "all"];
 
 /// A Redditor's profile. The anonymous `/user/{name}/about.json` endpoint
 /// answers 403, so user pages read the same GraphQL surface the app uses.
@@ -536,8 +547,9 @@ fn table(node: &Value, media: &Value) -> String {
 }
 
 static WIKI_PATH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^/r/([^/]+)/wiki/(.+)\.json$").unwrap());
-static COMBINED_PATH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^/r/([^/]+)/(new|rising)\.json$").unwrap());
-static POPULAR_PATH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^/r/popular/(new|rising)\.json$").unwrap());
+static SUBREDDIT_PATH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^/r/([^/]+)/([A-Za-z0-9_]+)\.json$").unwrap());
+static USER_PATH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^/user/([^/]+)/([A-Za-z0-9_]+)\.json$").unwrap());
+static DUPLICATES_PATH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:/r/[^/]+)?/duplicates/([A-Za-z0-9_]+)").unwrap());
 static HEADING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<h([1-6])>(.*?)</h[1-6]>").unwrap());
 static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[^>]*>").unwrap());
 
@@ -545,39 +557,560 @@ fn is_name(name: &str) -> bool {
 	!name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-/// Routes JSON API paths that GraphQL answers: wiki pages, `/r/all` New and
-/// Rising, and combined feeds whose New and Rising the JSON API refuses.
-pub fn route_extra(path: String, _quarantine: bool) -> Boxed<Option<Result<Value, String>>> {
+fn is_user_name(name: &str) -> bool {
+	!name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn choice(value: &str, allowed: &[&str], what: &str) -> Result<String, String> {
+	let value = value.to_lowercase();
+	if allowed.contains(&value.as_str()) {
+		Ok(value)
+	} else {
+		Err(format!("Unsupported {what}: {value}"))
+	}
+}
+
+fn range(path: &str) -> Result<Option<String>, String> {
+	param(path, "t")
+		.filter(|t| !t.is_empty())
+		.map(|t| choice(&t, &RANGES, "time range").map(|t| t.to_uppercase()))
+		.transpose()
+}
+
+fn after(path: &str) -> Result<String, String> {
+	let after = param(path, "after").unwrap_or_default();
+	if after.len() > MAX_CURSOR_LEN {
+		return Err("Invalid cursor".to_string());
+	}
+	Ok(after)
+}
+
+fn listing_after(children: Vec<Value>, after: &str) -> Value {
+	let mut result = listing(children);
+	result["data"]["after"] = if after.is_empty() { Value::Null } else { after.into() };
+	result
+}
+
+fn page_from_connection<'a>(connection: &'a Value, pick: impl Fn(&'a Value) -> &'a Value) -> (Vec<Value>, String) {
+	let items = connection["edges"]
+		.as_array()
+		.into_iter()
+		.flatten()
+		.map(|edge| pick(&edge["node"]))
+		.filter(|node| node["id"].as_str().is_some_and(|id| id.starts_with("t3_")))
+		.map(convert)
+		.collect();
+	(items, next_cursor(connection))
+}
+
+/// Routes JSON API paths that GraphQL answers, returning the JSON API's shape.
+/// `None` leaves paths GraphQL cannot serve, such as r/all's non-GraphQL sorts,
+/// to the JSON path.
+pub fn route_extra(path: String, quarantine: bool) -> Boxed<Option<Result<Value, String>>> {
 	async move {
 		let route = path.split('?').next().unwrap_or_default().to_string();
+		if let Some(ids) = route.strip_prefix("/by_id/") {
+			let ids: Vec<String> = ids.trim_end_matches(".json").split(',').map(str::to_string).collect();
+			if ids.is_empty() || !ids.iter().all(|id| id.strip_prefix("t3_").is_some_and(valid_id)) {
+				return Some(Err("Invalid post ID".to_string()));
+			}
+			return Some(by_id(ids).await.map(|posts| listing_after(posts, "")));
+		}
+		if route == "/search.json" {
+			return Some(search(&path, None, search_pane(&path)).await);
+		}
+		if route == "/subreddits/search.json" {
+			return Some(search(&path, None, "communities").await);
+		}
+		if route == "/users/search.json" {
+			return Some(search(&path, None, "people").await);
+		}
 		if let Some(caps) = WIKI_PATH.captures(&route) {
-			let sub = caps[1].to_string();
-			let page = caps[2].to_string();
-			return Some(wiki(&sub, &page).await);
-		}
-		if let Some(caps) = POPULAR_PATH.captures(&route) {
-			let sort = caps[1].to_string();
-			return Some(popular_feed(&path, &sort).await);
-		}
-		if let Some(caps) = COMBINED_PATH.captures(&route) {
-			let raw = caps[1].replace("%2B", "+").replace("%2b", "+");
-			if raw.contains('+') {
-				let sort = caps[2].to_string();
-				let subs: Vec<String> = raw.split('+').filter(|s| !s.is_empty()).map(str::to_lowercase).collect();
-				if subs.len() > 1 && subs.iter().all(|s| is_name(s)) {
-					return Some(combined_feed(&path, &subs, &sort).await);
-				}
-				return None;
+			if !is_name(&caps[1]) {
+				return Some(Err("Invalid subreddit name".to_string()));
 			}
+			return Some(wiki(&caps[1], &caps[2]).await);
 		}
-		if let Some(sort) = route.strip_prefix("/r/all/").and_then(|rest| rest.strip_suffix(".json")) {
-			if matches!(sort, "new" | "rising") {
-				return Some(all_feed(&path, sort).await);
+		if let Some(caps) = DUPLICATES_PATH.captures(&route) {
+			if !valid_id(&caps[1]) {
+				return Some(Err("Invalid post ID".to_string()));
 			}
+			return Some(duplicates(&caps[1], &param(&path, "sort").unwrap_or_default()).await);
 		}
-		None
+		if let Some(caps) = USER_PATH.captures(&route) {
+			let name = &caps[1];
+			if !is_user_name(name) {
+				return Some(Err("Invalid user name".to_string()));
+			}
+			let result = match &caps[2] {
+				"about" => user_about(name).await,
+				"submitted" => match user_feed(&path, name, &USER_SORTS, "new") {
+					Ok(feed) => user_posts(name, &feed).await,
+					Err(e) => Err(e),
+				},
+				"comments" => match user_feed(&path, name, &USER_SORTS, "new") {
+					Ok(feed) => user_comments(name, &feed).await,
+					Err(e) => Err(e),
+				},
+				"overview" => user_overview(&path, name).await,
+				_ => return None,
+			};
+			return Some(result);
+		}
+
+		let Some(caps) = SUBREDDIT_PATH.captures(&route) else {
+			return None;
+		};
+		let raw = caps[1].replace("%2B", "+").replace("%2b", "+");
+		let action = &caps[2];
+		if action == "search" {
+			return Some(search(&path, Some(&raw), search_pane(&path)).await);
+		}
+		if action == "about" {
+			if raw.contains('+') || !is_name(&raw) {
+				return Some(Err("Invalid subreddit name".to_string()));
+			}
+			return Some(subreddit_about(&raw).await);
+		}
+		if !FEED_SORTS.contains(&action.to_lowercase().as_str()) {
+			return None;
+		}
+		if raw.eq_ignore_ascii_case("popular") {
+			return Some(popular_feed(&path, action).await);
+		}
+		if raw.eq_ignore_ascii_case("all") {
+			if matches!(action, "new" | "rising") {
+				return Some(all_feed(&path, action).await);
+			}
+			return None;
+		}
+		let subs: Vec<String> = raw.split('+').filter(|s| !s.is_empty()).map(str::to_lowercase).collect();
+		if subs.is_empty() || !subs.iter().all(|s| is_name(s)) {
+			return Some(Err("Invalid subreddit name".to_string()));
+		}
+		let result = if subs.len() > 1 {
+			combined_feed(&path, &subs, action).await
+		} else {
+			subreddit_feed(&path, &subs[0], action).await
+		};
+		Some(result.map_err(|e| match e.as_str() {
+			"gated" | "quarantined" if quarantine => format!("r/{raw} is {e}, and Reddit no longer shows it to Redlib"),
+			_ => e,
+		}))
 	}
 	.boxed()
+}
+
+async fn by_id(ids: Vec<String>) -> Result<Vec<Value>, String> {
+	if ids.is_empty() {
+		return Ok(Vec::new());
+	}
+	let variables = json_value!({
+		"ids": ids,
+		"includePostContentPostHint": true,
+		"includePostContentThumbnailEnabled": true
+	});
+	let response = query_op("PostsByIds", POSTS_BY_IDS_HASH, &variables).await?;
+	Ok(
+		response["data"]["postsInfoByIds"]
+			.as_array()
+			.into_iter()
+			.flatten()
+			.filter(|node| node["id"].is_string())
+			.map(convert)
+			.collect(),
+	)
+}
+
+async fn duplicate_ids(id: &str) -> Result<Vec<String>, String> {
+	let response = query_op("CreatorStats", DUPLICATES_HASH, &json_value!({ "postId": format!("t3_{id}") })).await?;
+	let others = response["data"]["postInfoById"]["otherDiscussions"]["edges"].as_array().cloned().unwrap_or_default();
+	Ok(others.iter().filter_map(|edge| edge["node"]["id"].as_str().map(str::to_string)).collect())
+}
+
+async fn duplicates(id: &str, sort: &str) -> Result<Value, String> {
+	let mut ids = vec![format!("t3_{id}")];
+	ids.extend(duplicate_ids(id).await?);
+	let mut posts = by_id(ids).await?;
+	if posts.first().is_none_or(|post| post["data"]["id"] != id) {
+		return Err("Post not found".to_string());
+	}
+	let mut duplicates = posts.split_off(1);
+	posts[0]["data"]["num_duplicates"] = duplicates.len().into();
+	let key = if sort == "new" { "created_utc" } else { "num_comments" };
+	duplicates.sort_by(|a, b| b["data"][key].as_f64().unwrap_or_default().total_cmp(&a["data"][key].as_f64().unwrap_or_default()));
+	Ok(json_value!([listing_after(posts, ""), listing_after(duplicates, "")]))
+}
+
+struct UserFeed {
+	sort: String,
+	range: Option<String>,
+	after: String,
+}
+
+fn user_feed(path: &str, _name: &str, sorts: &[&str], default_sort: &str) -> Result<UserFeed, String> {
+	let sort = choice(&param(path, "sort").filter(|s| !s.is_empty()).unwrap_or_else(|| default_sort.to_string()), sorts, "sort")?;
+	Ok(UserFeed {
+		sort: sort.to_uppercase(),
+		range: range(path)?,
+		after: after(path)?,
+	})
+}
+
+fn user_variables(feed: &UserFeed, after: &str) -> Value {
+	let mut variables = json_value!({ "sort": feed.sort, "pageSize": PAGE_SIZE });
+	if let Some(range) = &feed.range {
+		variables["range"] = range.as_str().into();
+	}
+	if !after.is_empty() {
+		variables["after"] = to_cursor(after).into();
+	}
+	variables
+}
+
+async fn user_posts_items(name: &str, feed: &UserFeed, after: &str) -> Result<(Vec<Value>, String), String> {
+	let mut variables = user_variables(feed, after);
+	variables["username"] = name.into();
+	let response = query_op("UserSubmittedPosts", USER_POSTS_HASH, &variables).await?;
+	let post_feed = &response["data"]["postFeed"];
+	if post_feed.is_null() {
+		return Err(format!("u/{name} doesn't exist"));
+	}
+	Ok(page_from_connection(&post_feed["posts"], |node| node))
+}
+
+async fn user_comments_items(name: &str, feed: &UserFeed, after: &str) -> Result<(Vec<Value>, String), String> {
+	let mut variables = user_variables(feed, after);
+	variables["name"] = name.into();
+	let response = query_op("SubmittedComments", USER_COMMENTS_HASH, &variables).await?;
+	let user = &response["data"]["redditorInfoByName"];
+	if user.is_null() {
+		return Err(format!("u/{name} doesn't exist"));
+	}
+	let comments = &user["comments"];
+	let previews: Vec<&Value> = comments["edges"]
+		.as_array()
+		.into_iter()
+		.flatten()
+		.map(|edge| &edge["node"])
+		.filter(|node| node["id"].is_string())
+		.collect();
+	let next = next_cursor(comments);
+	if previews.is_empty() {
+		return Ok((Vec::new(), next));
+	}
+
+	let ids: Vec<&Value> = previews.iter().map(|node| &node["id"]).collect();
+	let response = query_op(
+		"LiveCommentsByIds",
+		COMMENTS_BY_IDS_HASH,
+		&json_value!({ "ids": ids, "includePremiumAvatarTreatment": false }),
+	)
+	.await?;
+	let full = response["data"]["commentsByIds"].as_array().cloned().unwrap_or_default();
+	let comments = previews
+		.iter()
+		.filter_map(|preview| full.iter().find(|c| c["id"] == preview["id"]).map(|c| convert_comment(c, &preview["postInfo"]["title"])))
+		.collect();
+	Ok((comments, next))
+}
+
+async fn user_posts(name: &str, feed: &UserFeed) -> Result<Value, String> {
+	let (posts, next) = user_posts_items(name, feed, &feed.after).await?;
+	Ok(listing_after(posts, &next))
+}
+
+async fn user_comments(name: &str, feed: &UserFeed) -> Result<Value, String> {
+	let (comments, next) = user_comments_items(name, feed, &feed.after).await?;
+	Ok(listing_after(comments, &next))
+}
+
+fn user_cursors(after: &str) -> HashMap<String, String> {
+	after
+		.split(',')
+		.filter_map(|c| c.split_once(':'))
+		.map(|(key, after)| (key.to_string(), after.to_string()))
+		.collect()
+}
+
+async fn user_overview(path: &str, name: &str) -> Result<Value, String> {
+	let feed = user_feed(path, name, &USER_SORTS, "new")?;
+	let cursors = user_cursors(&feed.after);
+	let post_after = cursors.get("posts").cloned().unwrap_or_default();
+	let comment_after = cursors.get("comments").cloned().unwrap_or_default();
+	let (posts, comments) = futures_lite::future::zip(user_posts_items(name, &feed, &post_after), user_comments_items(name, &feed, &comment_after)).await;
+	let (posts, _) = posts?;
+	let (comments, _) = comments?;
+	let (items, after) = merge_feeds(&feed.sort, vec![("posts".to_string(), posts), ("comments".to_string(), comments)], cursors);
+	Ok(listing_after(items, &after))
+}
+
+fn rank(sort: &str, item: &Value, index: usize, size: usize) -> f64 {
+	let data = &item["data"];
+	let score = data["score"].as_f64().unwrap_or_default();
+	let created = data["created_utc"].as_f64().unwrap_or_default();
+	match sort {
+		"NEW" => created,
+		"TOP" => score,
+		"HOT" => score.signum() * score.abs().max(1.0).log10() + (created - 1_134_028_003.0) / 45000.0,
+		_ => 1.0 - index as f64 / size as f64,
+	}
+}
+
+fn merge_feeds(sort: &str, feeds: Vec<(String, Vec<Value>)>, mut cursors: HashMap<String, String>) -> (Vec<Value>, String) {
+	let keys: Vec<String> = feeds.iter().map(|(key, _)| key.clone()).collect();
+	let mut feeds: Vec<(String, VecDeque<(usize, Value)>)> = feeds.into_iter().map(|(key, items)| (key, items.into_iter().enumerate().collect())).collect();
+	let sizes: Vec<usize> = feeds.iter().map(|(_, items)| items.len()).collect();
+	let mut items = Vec::new();
+	while items.len() < PAGE_SIZE {
+		let best = feeds
+			.iter()
+			.enumerate()
+			.filter_map(|(i, (_, feed))| feed.front().map(|(index, item)| (i, rank(sort, item, *index, sizes[i]))))
+			.max_by(|a, b| a.1.total_cmp(&b.1));
+		let Some((i, _)) = best else { break };
+		let (key, feed) = &mut feeds[i];
+		if let Some((_, item)) = feed.pop_front() {
+			cursors.insert(key.clone(), item["data"]["name"].as_str().unwrap_or_default().to_string());
+			items.push(item);
+		}
+	}
+	let after = if items.is_empty() {
+		String::new()
+	} else {
+		keys
+			.iter()
+			.filter_map(|key| cursors.get(key).map(|after| format!("{key}:{after}")))
+			.collect::<Vec<_>>()
+			.join(",")
+	};
+	(items, after)
+}
+
+fn convert_comment(node: &Value, link_title: &Value) -> Value {
+	let fullname = node["id"].as_str().unwrap_or_default();
+	let content = &node["content"];
+	let permalink = node["permalink"].as_str().unwrap_or_default();
+	let mut segments = permalink.split('/').skip(1);
+	let subreddit = match (segments.next(), segments.next()) {
+		(Some("r"), Some(sub)) => sub.to_string(),
+		(Some("user"), Some(name)) => format!("u_{name}"),
+		_ => String::new(),
+	};
+	let author = &node["authorInfo"];
+	json_value!({
+		"kind": "t1",
+		"data": {
+			"id": fullname.strip_prefix("t1_").unwrap_or(fullname),
+			"name": fullname,
+			"author": author["name"].as_str().or(author["attributes"]["redditHandleInfo"]["username"].as_str()).unwrap_or("[deleted]"),
+			"body": content["markdown"],
+			"body_html": format!("<div class=\"md\">{}</div>", content_html(content)),
+			"score": node["score"].as_i64().unwrap_or_default(),
+			"created_utc": timestamp(&node["createdAt"]).unwrap_or_default(),
+			"permalink": permalink,
+			"link_title": link_title,
+			"subreddit": subreddit,
+			"distinguished": node["distinguishedAs"].as_str().map(str::to_lowercase),
+			"stickied": node["isStickied"] == true,
+		}
+	})
+}
+
+async fn user_about(name: &str) -> Result<Value, String> {
+	let info = match user(name.to_owned()).await? {
+		Some(info) => info,
+		None => return Err(format!("no Redditor named {name}")),
+	};
+	let profile = &info["profile"];
+	let styles = &profile["styles"];
+	let icon = styles["legacyIcon"]["url"]
+		.as_str()
+		.filter(|url| !url.is_empty())
+		.or_else(|| styles["icon"].as_str())
+		.unwrap_or_default();
+	Ok(json_value!({
+		"kind": "t2",
+		"data": {
+			"name": info["name"].as_str().unwrap_or(name),
+			"created": timestamp(&profile["createdAt"]).unwrap_or_default(),
+			"total_karma": info["karma"]["total"],
+			"subreddit": {
+				"title": profile["title"],
+				"icon_img": icon,
+				"banner_img": profile["styles"]["profileBanner"],
+				"public_description": profile["publicDescriptionText"],
+				"over_18": profile["isNsfw"] == true,
+			}
+		}
+	}))
+}
+
+async fn subreddit_about(sub: &str) -> Result<Value, String> {
+	let info = match subreddit(sub.to_owned()).await? {
+		Some(info) => info,
+		None => return Err(format!("r/{sub} is unavailable")),
+	};
+	let styles = &info["styles"];
+	let count = |value: &Value| value.as_i64().or_else(|| value.as_f64().map(|n| n.round() as i64));
+	let wiki_enabled = info["wiki"]["indexPage"]["status"].as_str().is_some_and(|status| status != "WIKI_DISABLED");
+	Ok(json_value!({
+		"kind": "t5",
+		"data": {
+			"display_name": info["name"],
+			"title": info["title"],
+			"public_description": info["publicDescriptionText"],
+			"description_html": format!("<div class=\"md\">{}</div>", content_html(&info["description"])),
+			"subscribers": count(&info["subscribersCount"]),
+			"accounts_active": count(&info["communityStats"]["weeklyActiveUsersCount"]),
+			"community_icon": styles["icon"],
+			"icon_img": styles["legacyIcon"]["url"],
+			"wiki_enabled": wiki_enabled,
+			"over18": info["isNsfw"] == true,
+		}
+	}))
+}
+
+async fn subreddit_feed(path: &str, sub: &str, sort: &str) -> Result<Value, String> {
+	let sort = choice(sort, &FEED_SORTS, "sort")?;
+	let range = range(path)?;
+	let after = after(path)?;
+	let (posts, next) = subreddit_feed_page(sub, &sort.to_uppercase(), range.as_deref(), &after).await?;
+	Ok(listing_after(posts, &next))
+}
+
+fn search_pane(path: &str) -> &'static str {
+	match param(path, "type").as_deref() {
+		Some("comment") => "comments",
+		Some("media") => "media",
+		_ => "posts",
+	}
+}
+
+fn search_variables(path: &str, text: String, pane: &str) -> Value {
+	let nsfw = param(path, "include_over_18").is_some();
+	let mut filters = vec![("safe_search", if nsfw { "off" } else { "on" }.to_string())];
+	let sort = param(path, "sort").filter(|s| !s.is_empty());
+	if let Some(sort) = &sort {
+		filters.push(("sort", sort.to_uppercase()));
+	}
+	if let Some(range) = param(path, "t").filter(|t| !t.is_empty() && !matches!(sort.as_deref(), Some("hot" | "new"))) {
+		filters.push(("time_range", range));
+	}
+	if let Some(types) = param(path, "post_types").filter(|t| !t.is_empty() && t != "all") {
+		filters.push(("post_types", types));
+	}
+	let options = [
+		("page_type", "search_results".to_string()),
+		("pane", pane.to_string()),
+		("pref_allow_nsfw", if nsfw { "1" } else { "0" }.to_string()),
+		("is_eligible_for_kwf", "0".to_string()),
+		("after", param(path, "after").unwrap_or_default()),
+		("treatment", "default".to_string()),
+	];
+	let inputs = |pairs: &[(&str, String)]| pairs.iter().map(|(key, value)| json_value!({ "key": key, "value": value })).collect::<Vec<_>>();
+	let mut hasher = DefaultHasher::new();
+	text.hash(&mut hasher);
+	let hash = hasher.finish();
+	let query_id = format!("00000000-0000-4000-8000-{:012x}", hash & 0xffff_ffff_ffff);
+	json_value!({
+		"query": text,
+		"queryId": query_id,
+		"filters": inputs(&filters),
+		"options": inputs(&options),
+		"includeSubredditUnit": true,
+	})
+}
+
+async fn search(path: &str, sub: Option<&str>, pane: &str) -> Result<Value, String> {
+	let mut text = param(path, "q").unwrap_or_default();
+	if let Some(sub) = sub.filter(|_| param(path, "restrict_sr").is_some_and(|r| !r.is_empty())) {
+		text = format!("{text} subreddit:{sub}");
+	}
+	let pane = if pane == "media" && param(path, "post_types").is_some_and(|t| !t.is_empty() && t != "all") {
+		"posts"
+	} else {
+		pane
+	};
+	let variables = search_variables(path, text, pane);
+	let response = query_op("DynamicSearch", DYNAMIC_SEARCH_HASH, &variables).await?;
+	let mut listing = search_listing(&response).ok_or_else(|| format!("DynamicSearch returned no results: {}", response["errors"]))?;
+	if let Some(children) = listing["data"]["children"].as_array_mut() {
+		if param(path, "include_over_18").is_none() {
+			children.retain(|child| child["data"]["over_18"] != true);
+		}
+		if let Some(limit) = param(path, "limit").and_then(|l| l.parse::<usize>().ok()) {
+			children.truncate(limit);
+		}
+	}
+	Ok(listing)
+}
+
+fn search_listing(response: &Value) -> Option<Value> {
+	let main = response["data"]["search"]["dynamic"]["components"]["main"].as_object()?;
+	let children: Vec<Value> = main["edges"]
+		.as_array()
+		.into_iter()
+		.flatten()
+		.flat_map(|edge| edge["node"]["children"].as_array().into_iter().flatten())
+		.filter_map(search_result)
+		.collect();
+	let page = &main["pageInfo"];
+	let after = if page["hasNextPage"] == true { page["endCursor"].clone() } else { Value::Null };
+	Some(json_value!({ "kind": "Listing", "data": { "after": after, "children": children } }))
+}
+
+fn search_result(result: &Value) -> Option<Value> {
+	match result["__typename"].as_str()? {
+		"SearchPost" | "SearchMediaPost" => Some(convert(&result["post"])),
+		"SearchComment" => search_comment(&result["comment"]),
+		"SearchCommunity" => search_community(&result["community"]),
+		"SearchAuthor" => search_user(&result["author"]),
+		_ => None,
+	}
+}
+
+fn search_comment(comment: &Value) -> Option<Value> {
+	let post = &comment["postInfo"];
+	let (_, mut item_result) = item(&json_value!({ "depth": 0, "parentId": post["id"], "node": comment }), "")?;
+	let subreddit = post["subreddit"]["name"].as_str().unwrap_or_default();
+	let post_id = post["id"].as_str()?.trim_start_matches("t3_");
+	let id = item_result["data"]["id"].as_str()?.to_string();
+	item_result["data"]["link_title"] = post["title"].clone();
+	item_result["data"]["link_id"] = post["id"].clone();
+	item_result["data"]["permalink"] = format!("/r/{subreddit}/comments/{post_id}/comment/{id}/").into();
+	item_result["data"]["subreddit"] = subreddit.into();
+	item_result["data"]["over_18"] = (post["isNsfw"] == true).into();
+	Some(item_result)
+}
+
+fn search_community(sub: &Value) -> Option<Value> {
+	let name = sub["name"].as_str()?;
+	Some(json_value!({
+		"kind": "t5",
+		"data": {
+			"display_name": name,
+			"url": sub["path"],
+			"community_icon": sub["styles"]["icon"],
+			"icon_img": sub["styles"]["legacyIcon"]["url"],
+			"public_description": sub["publicDescriptionText"],
+			"subscribers": sub["subscribersCount"],
+		}
+	}))
+}
+
+fn search_user(author: &Value) -> Option<Value> {
+	let profile = &author["profileInfo"];
+	Some(json_value!({
+		"kind": "t2",
+		"data": {
+			"name": author["name"].as_str()?,
+			"created_utc": timestamp(&profile["createdAt"]),
+			"total_karma": author["karma"]["total"],
+			"icon_img": author["icon"]["url"],
+			"subreddit": { "over_18": profile["isNsfw"] == true },
+		}
+	}))
 }
 
 /// A wiki page as the JSON API's, without `content_html` if it doesn't exist.
@@ -869,7 +1402,11 @@ async fn subreddit_feed_page(sub: &str, sort: &str, range: Option<&str>, after: 
 	let response = query_op("SubredditFeedElements", SUBREDDIT_FEED_HASH, &variables).await?;
 	let feed = &response["data"]["postFeed"];
 	if feed["__typename"] == "UnavailableSubreddit" {
-		return Err(format!("r/{sub} is unavailable"));
+		let reason = feed["forbiddenReason"].as_str().map(str::to_lowercase);
+		return Err(match reason.as_deref() {
+			Some(reason @ ("gated" | "quarantined" | "private" | "banned")) => reason.to_string(),
+			_ => format!("r/{sub} is unavailable"),
+		});
 	}
 	if feed["__typename"] != "Subreddit" {
 		return Err(format!("r/{sub} doesn't exist"));
@@ -912,6 +1449,7 @@ async fn popular_feed(path: &str, sort: &str) -> Result<Value, String> {
 	let after = next_cursor(elements);
 	let mut result = listing(posts);
 	result["data"]["after"] = if after.is_empty() { Value::Null } else { after.into() };
+	result["data"]["geo_filter"] = "GLOBAL".into();
 	Ok(result)
 }
 
@@ -941,21 +1479,32 @@ async fn combined_feed(path: &str, subs: &[String], sort: &str) -> Result<Value,
 	}
 
 	let mut children: Vec<Value>;
-	if sort_upper == "NEW" {
-		children = feeds.iter().flat_map(|(_, posts, _)| posts.iter().cloned()).collect();
-		children.sort_by(|a, b| {
-			b["data"]["created_utc"]
-				.as_f64()
-				.unwrap_or_default()
-				.total_cmp(&a["data"]["created_utc"].as_f64().unwrap_or_default())
-		});
-	} else {
-		let max_len = feeds.iter().map(|(_, posts, _)| posts.len()).max().unwrap_or(0);
-		children = Vec::new();
-		for i in 0..max_len {
-			for (_, posts, _) in &feeds {
-				if let Some(post) = posts.get(i) {
-					children.push(post.clone());
+	match sort_upper.as_str() {
+		"NEW" => {
+			children = feeds.iter().flat_map(|(_, posts, _)| posts.iter().cloned()).collect();
+			children.sort_by(|a, b| {
+				b["data"]["created_utc"]
+					.as_f64()
+					.unwrap_or_default()
+					.total_cmp(&a["data"]["created_utc"].as_f64().unwrap_or_default())
+			});
+		}
+		"TOP" => {
+			children = feeds.iter().flat_map(|(_, posts, _)| posts.iter().cloned()).collect();
+			children.sort_by(|a, b| b["data"]["score"].as_f64().unwrap_or_default().total_cmp(&a["data"]["score"].as_f64().unwrap_or_default()));
+		}
+		"HOT" => {
+			children = feeds.iter().flat_map(|(_, posts, _)| posts.iter().cloned()).collect();
+			children.sort_by(|a, b| rank("HOT", b, 0, 1).total_cmp(&rank("HOT", a, 0, 1)));
+		}
+		_ => {
+			let max_len = feeds.iter().map(|(_, posts, _)| posts.len()).max().unwrap_or(0);
+			children = Vec::new();
+			for i in 0..max_len {
+				for (_, posts, _) in &feeds {
+					if let Some(post) = posts.get(i) {
+						children.push(post.clone());
+					}
 				}
 			}
 		}
@@ -1215,5 +1764,67 @@ mod tests {
 
 		assert_eq!(comments[1]["data"]["replies"], "");
 		assert_eq!(comments[2]["kind"], "more");
+	}
+
+	#[test]
+	fn test_route_helpers_and_validation() {
+		assert_eq!(choice("Top", &FEED_SORTS, "sort"), Ok("top".to_string()));
+		assert!(choice("bad\"", &FEED_SORTS, "sort").is_err());
+		assert_eq!(range("?t=week"), Ok(Some("WEEK".to_string())));
+		assert_eq!(range("?t="), Ok(None));
+		assert!(range("?t=decade").is_err());
+		assert!(after(&format!("?after={}", "a".repeat(MAX_CURSOR_LEN + 1))).is_err());
+		assert!(is_user_name("some-user"));
+		assert!(!is_user_name("some.user"));
+		assert_eq!(search_pane("/search?q=rust&type=comment"), "comments");
+		assert_eq!(search_pane("/search?q=rust&type=media"), "media");
+		assert_eq!(search_pane("/search?q=rust"), "posts");
+
+		let route = |path: &str| futures_lite::future::block_on(route_extra(path.to_string(), false));
+		assert!(matches!(route("/by_id/t3_../x.json"), Some(Err(_))));
+		assert!(matches!(route("/r/a..b/hot.json"), Some(Err(_))));
+		assert!(matches!(route("/user/../submitted.json"), Some(Err(_))));
+		assert!(route("/r/all/hot.json").is_none());
+		assert!(route("/unknown.json").is_none());
+	}
+
+	#[test]
+	fn test_search_variables_shape() {
+		let vars = search_variables("/search?q=rust&type=comment&sort=top&t=week&include_over_18=on", "rust".into(), "comments");
+		assert_eq!(vars["query"], "rust");
+		assert_eq!(vars["filters"].as_array().unwrap().len(), 3);
+		assert_eq!(vars["filters"][0]["key"], "safe_search");
+		assert_eq!(vars["filters"][0]["value"], "off");
+		assert_eq!(vars["filters"][1]["value"], "TOP");
+		assert_eq!(vars["filters"][2]["value"], "week");
+		assert!(vars["options"].as_array().unwrap().iter().any(|o| o["key"] == "pane" && o["value"] == "comments"));
+	}
+
+	#[test]
+	fn test_convert_comment_and_merge_order() {
+		let comment = json_value!({
+			"id": "t1_abc",
+			"content": { "markdown": "hello" },
+			"authorInfo": { "name": "alice" },
+			"score": 12,
+			"createdAt": "2026-12-17T00:00:00.000000+0000",
+			"permalink": "/r/rust/comments/xyz/title/abc/",
+			"distinguishedAs": "MODERATOR",
+			"isStickied": true
+		});
+		let converted = convert_comment(&comment, &json_value!("Title"));
+		assert_eq!(converted["kind"], "t1");
+		assert_eq!(converted["data"]["id"], "abc");
+		assert_eq!(converted["data"]["subreddit"], "rust");
+		assert_eq!(converted["data"]["distinguished"], "moderator");
+		assert!(converted["data"]["stickied"] == true);
+		assert!(converted["data"]["body_html"].as_str().unwrap().contains("hello"));
+
+		let item = |name: &str, created: f64| json_value!({ "data": { "name": name, "created_utc": created, "score": 1 } });
+		let feeds = vec![("posts".to_string(), vec![item("t3_old", 100.0)]), ("comments".to_string(), vec![item("t1_new", 200.0)])];
+		let (items, cursor) = merge_feeds("NEW", feeds, HashMap::new());
+		assert_eq!(items[0]["data"]["name"], "t1_new");
+		assert_eq!(items[1]["data"]["name"], "t3_old");
+		assert_eq!(cursor, "posts:t3_old,comments:t1_new");
 	}
 }

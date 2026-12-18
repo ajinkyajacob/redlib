@@ -1,12 +1,14 @@
 # Reddit API shutdown watch
 
-Status: **deferred** — reviewed 2026-10-27, no code change planned until a
-listing endpoint actually fails.
+Status: **GraphQL-first coverage implemented 2026-12-17**. Every Reddit surface
+that the Android persisted GraphQL endpoint covers now reads from GraphQL first
+through `client::json`; the JSON API remains an automatic fallback and can be
+forced with `REDLIB_ENABLE_GQL=off`.
 
-This file is the reminder for the other half of the work. Comments, user
-profiles and the subreddit sidebar already come from Reddit's app GraphQL;
-everything else in redlib still reads the public JSON API, which Reddit has
-announced it is shutting down.
+`gql-fed.reddit.com` is the official app's internal persisted-query endpoint,
+separate from the public API. It is the durable path, but its **persisted
+hashes and field shapes change with app releases**, so the operation hash table
+and fallback behavior need periodic maintenance.
 
 ## Confirmed timeline
 
@@ -23,69 +25,56 @@ From Reddit's r/redditdev announcement, 2026-09-30
 Secondary coverage: [TechCrunch, 2026-09-30](https://techcrunch.com/2026/09/30/reddit-is-killing-rss-feeds-ending-public-api-access-because-of-ai-bots/),
 [TechRepublic](https://www.techrepublic.com/article/news-reddit-rss-public-api-shutdown/).
 
-## What is *not* confirmed
+## Coverage
 
-No public statement says `gql-fed.reddit.com` retires in 2027. It is the
-official app's internal persisted-query endpoint, separate from the public
-API, and the app still needs it. Treat it as the durable path, not a
-scheduled casualty.
+`src/gql.rs::route_extra` routes matching JSON API paths to GraphQL and converts
+the responses into the JSON API shapes (listings of `t3` posts, `t1` comments,
+`t5` subreddits, `t2` users), so templates and callers stay unchanged.
+`src/client.rs::json` is the single choke point: it tries GraphQL first, then
+falls back to the JSON API on errors (with a short cooldown for infrastructure
+failures).
 
-What does decay there is the **persisted hashes**: they change with app
-releases. When a query starts failing, re-extract the hash (see below); the
-endpoint itself is not expected to disappear.
+| Area | GraphQL operation | Notes |
+|---|---|---|
+| Post comments | `PostComments` | Web, REST, MCP |
+| Post metadata / by ID | `PostsByIds` | Replaces `/by_id` JSON |
+| Subreddit listings | `SubredditFeedElements` | All sorts (`hot`, `new`, `top`, `rising`, `controversial`, `best`) + `t` / `after` |
+| Popular listings | `PopularFeedElements` | All sorts; backfills `geo_filter: GLOBAL` |
+| Combined feeds (`r/a+b`) | `SubredditFeedElements` merge | All sorts; per-sub cursors |
+| User profile | `UserProfile` | Metadata/about |
+| User submissions | `UserSubmittedPosts` | Submitted + overview merge |
+| User comments | `SubmittedComments` + `LiveCommentsByIds` | Full comment bodies |
+| Search | `DynamicSearch` | Posts, comments, media, communities, people |
+| Wiki | `SubredditWiki` | Pages + TOC |
+| Subreddit sidebar/about | `SubredditInfoByName` | Sidebar and about JSON |
+| Duplicates | `CreatorStats` + `PostsByIds` | Duplicate list |
+| RSS | listing path | Inherits GraphQL-backed listings when enabled |
+| REST API / MCP | `client::json`, `gql::thread` | Inherit the same paths |
 
-## Still on the public JSON API
+Known residual JSON/session dependency:
 
-All of these go through `client::json` and are public API surface:
+- `/r/all/new` and `/r/all/rising` still use Reddit's `/new.json` /
+  `/rising.json` through the session-scoped token (`AllFeedSdui` is dead).
+- `/r/all` for other sorts uses the `/r/all%2B` JSON mapping.
+- If one of these or an uncovered operation fails, the JSON fallback is tried;
+  if both are gone, add an HTML/session fallback (see Phase 2 below).
 
-| Area | Call site |
-|---|---|
-| Subreddit listings | `src/subreddit.rs` (`/r/{sub}/{sort}.json`) |
-| Front page / popular | `src/subreddit.rs`, `src/client.rs` (`/r/popular/hot.json`) |
-| Post metadata for the comments path | `src/gql.rs` (`/by_id/t3_{id}.json`) |
-| Post detail fallback | `src/post.rs` |
-| User listings | `src/user.rs` (`/user/{name}/{listing}.json`) |
-| Search (posts, comments, subreddits) | `src/search.rs` |
-| Wiki pages | `src/subreddit.rs` (`/r/{sub}/wiki/{page}.json`) |
-| Duplicate-post lookup | `src/duplicates.rs` |
-| RSS feeds | `src/subreddit.rs::rss` (renders from listing JSON) |
-| Subreddit/user/subreddit-name fallbacks | `src/subreddit.rs`, `src/user.rs`, `src/utils.rs` |
+## Fallback and configuration
 
-`src/api.rs` and `src/mcp/fetch.rs` build their own `.json` paths, so the REST
-and MCP surfaces inherit the same risk.
-
-## Already migrated (this branch)
-
-- Comments: `PostComments` persisted op — `src/gql.rs::thread`.
-- Post comments on web, REST and MCP all route through it.
-- User profiles: `UserProfile` — `src/gql.rs::user`.
-- Subreddit sidebar: `SubredditInfoByName` — `src/gql.rs::subreddit`.
-
-Each keeps the JSON route as a fallback, so a GraphQL error degrades instead
-of blanking the page.
-
-## Symptom when it breaks
-
-A listing stops rendering with an error page, or `client::json` returns a 403
-with Reddit's "blocked" body. Comments and profiles keep working, which makes
-the failure look partial.
-
-## Mitigation ladder (when it happens)
-
-1. Confirm scope: hit the endpoint with `curl` and a browser user-agent. Check
-   whether it is one path (`/r/x/hot.json`) or the whole JSON surface.
-2. If listings are gone, the replacement is a GraphQL feed operation. The APK
-   exposes `SubredditFeedSdui`, `HomeFeedWithDefer`, `PopularFeedSdui`,
-   `LatestFeedSdui`, `ExploreFeedSdui` and friends — but they return
-   server-driven UI components, not a `Listing`. This is a mapping project, not
-   a hash swap.
-3. Failing everything else, the JSON network can be re-enabled by pointing the
-   OAuth client at a working backend (upstream redlib instances, a self-hosted
-   proxy), but that changes the deployment story.
-
-The single choke point to add a fallback in is `client::json` in
-`src/client.rs` (plus the two path builders in `src/api.rs` and
-`src/mcp/fetch.rs`), not each call site.
+- `REDLIB_ENABLE_GQL` (default `on`): set to `off`, `false`, or `0` to bypass
+  GraphQL and use the JSON API only.
+- On a covered path, a GraphQL infrastructure/operation failure logs a warning
+  and falls back to the existing JSON route. The affected route category enters
+  a 5-minute cooldown so a stale persisted hash does not double every request.
+  Domain responses (private/gated/missing subreddit, missing post) do not trigger
+  the cooldown.
+- GraphQL and JSON share the OAuth token. JSON keeps its existing rate-limit
+  counter and rollover logic; GraphQL responses come from a separate upstream
+  quota, so its rate-limit headers are intentionally not written into the JSON
+  counter.
+- Rollback without rebuilding: set `REDLIB_ENABLE_GQL=off` in `redlib.env` and
+  restart (`systemctl restart redlib` on Oracle, `docker compose up -d` on
+  archserver), or restore the previous binary backup.
 
 ## Maintaining the persisted hashes
 
@@ -94,6 +83,15 @@ Hashes live at the top of `src/gql.rs`:
 - `POST_COMMENTS_HASH`
 - `USER_PROFILE_HASH`
 - `SUBREDDIT_INFO_HASH`
+- `SUBREDDIT_WIKI_HASH`
+- `SUBREDDIT_FEED_HASH`
+- `POPULAR_FEED_HASH`
+- `POSTS_BY_IDS_HASH`
+- `DUPLICATES_HASH` (`CreatorStats`)
+- `USER_POSTS_HASH`
+- `USER_COMMENTS_HASH`
+- `COMMENTS_BY_IDS_HASH` (`LiveCommentsByIds`)
+- `DYNAMIC_SEARCH_HASH`
 
 To refresh one:
 
@@ -109,8 +107,20 @@ To refresh one:
 Reddit rejects raw query text; only the persisted hash works, so the hash is
 the only thing that needs updating when the app changes its operations.
 
-## Revisit triggers
+## Symptom when it breaks
 
-- Any listing/REST/MCP error caused by a 403 from the JSON endpoints.
-- **By 2027-02-01**, to test the listing path against the March 2027 cutoff,
-  rather than discovering it in production.
+A listing stops rendering with an error page, or `client::json` returns a 403
+with Reddit's "blocked" body. Check the app log for `GraphQL route failed for`
+warnings to distinguish a stale persisted hash from a JSON-only failure.
+
+## Phase 2 contingencies (not implemented yet)
+
+If GraphQL hashes become unstable or JSON fallback disappears, borrow selectively
+from active forks (do not merge their whole architecture):
+
+- Nightalb-style `scraped` fallback: shreddit comment fragments and old-listing
+  HTML (requires a parser and careful link rewriting).
+- Session-cookie pool / cookie-file rotation for logged-in JSON and GraphQL.
+- Stale cache for read-only pages during upstream outages.
+
+These would be added behind the same `route_extra`/`client::json` seam.

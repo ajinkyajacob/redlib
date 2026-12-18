@@ -103,6 +103,9 @@ pub struct Config {
 	#[serde(rename = "REDLIB_ENABLE_RSS")]
 	pub(crate) enable_rss: Option<String>,
 
+	#[serde(rename = "REDLIB_ENABLE_GQL")]
+	pub(crate) enable_gql: Option<String>,
+
 	#[serde(rename = "REDLIB_FULL_URL")]
 	pub(crate) full_url: Option<String>,
 
@@ -154,6 +157,7 @@ impl Config {
 			robots_disable_indexing: parse("REDLIB_ROBOTS_DISABLE_INDEXING"),
 			pushshift: parse("REDLIB_PUSHSHIFT_FRONTEND"),
 			enable_rss: parse("REDLIB_ENABLE_RSS"),
+			enable_gql: parse("REDLIB_ENABLE_GQL"),
 			full_url: parse("REDLIB_FULL_URL"),
 			default_remove_default_feeds: parse("REDLIB_DEFAULT_REMOVE_DEFAULT_FEEDS"),
 		}
@@ -184,6 +188,7 @@ fn get_setting_from_config(name: &str, config: &Config) -> Option<String> {
 		"REDLIB_ROBOTS_DISABLE_INDEXING" => config.robots_disable_indexing.clone(),
 		"REDLIB_PUSHSHIFT_FRONTEND" => config.pushshift.clone(),
 		"REDLIB_ENABLE_RSS" => config.enable_rss.clone(),
+		"REDLIB_ENABLE_GQL" => config.enable_gql.clone(),
 		"REDLIB_FULL_URL" => config.full_url.clone(),
 		"REDLIB_DEFAULT_REMOVE_DEFAULT_FEEDS" => config.default_remove_default_feeds.clone(),
 		_ => None,
@@ -193,6 +198,14 @@ fn get_setting_from_config(name: &str, config: &Config) -> Option<String> {
 /// Retrieves setting from environment variable or config file.
 pub fn get_setting(name: &str) -> Option<String> {
 	get_setting_from_config(name, &CONFIG)
+}
+
+/// Whether GraphQL-backed paths should be tried before the JSON API.
+pub fn enable_gql() -> bool {
+	match get_setting("REDLIB_ENABLE_GQL") {
+		Some(val) => !matches!(val.to_lowercase().as_str(), "off" | "false" | "0"),
+		None => true,
+	}
 }
 
 #[cfg(test)]
